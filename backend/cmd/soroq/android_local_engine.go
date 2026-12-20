@@ -172,13 +172,12 @@ func completeAndroidLocalEngineLayout(androidBundleDir, flutterBin string) error
 
 	// Stock, version-matched host tooling (NOT soroq-specific; the pack deliberately omits these).
 	stockLinks := map[string]string{
-		filepath.Join(targetOut, "flutter_patched_sdk"):             filepath.Join(commonEngine, "flutter_patched_sdk"),
-		filepath.Join(targetOut, "flutter_patched_sdk_product"):     filepath.Join(commonEngine, "flutter_patched_sdk_product"),
-		filepath.Join(targetOut, "icudtl.dat"):                      filepath.Join(hostEngine, "icudtl.dat"),
-		filepath.Join(hostOut, "dart-sdk"):                          filepath.Join(cacheDir, "dart-sdk"),
-		filepath.Join(hostOut, "flutter_patched_sdk"):               filepath.Join(commonEngine, "flutter_patched_sdk"),
-		filepath.Join(hostOut, "gen", "const_finder.dart.snapshot"): filepath.Join(hostEngine, "const_finder.dart.snapshot"),
-		filepath.Join(hostOut, "font-subset"):                       filepath.Join(hostEngine, "font-subset"),
+		filepath.Join(targetOut, "flutter_patched_sdk"):         filepath.Join(commonEngine, "flutter_patched_sdk"),
+		filepath.Join(targetOut, "flutter_patched_sdk_product"): filepath.Join(commonEngine, "flutter_patched_sdk_product"),
+		filepath.Join(targetOut, "icudtl.dat"):                  filepath.Join(hostEngine, "icudtl.dat"),
+		filepath.Join(hostOut, "dart-sdk"):                      filepath.Join(cacheDir, "dart-sdk"),
+		filepath.Join(hostOut, "flutter_patched_sdk"):           filepath.Join(commonEngine, "flutter_patched_sdk"),
+		filepath.Join(hostOut, "font-subset"):                   filepath.Join(hostEngine, "font-subset"),
 	}
 	for dst, src := range stockLinks {
 		if _, err := os.Stat(src); err != nil {
@@ -189,6 +188,9 @@ func completeAndroidLocalEngineLayout(androidBundleDir, flutterBin string) error
 		}
 	}
 
+	if err := linkOptionalConstFinder(hostEngine, hostOut); err != nil {
+		return err
+	}
 	// Stock Android Gradle embedding Maven repo (flutter_embedding_release: pure Java, no native engine).
 	if err := materializeStockAndroidEmbedding(cacheDir, targetOut); err != nil {
 		return err
@@ -422,16 +424,44 @@ func resolveFrontendHostEngineDir(cacheDir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read frontend engine cache %s: %w", engineRoot, err)
 	}
+	// The host engine dir is the one carrying icudtl.dat. A frontend before Flutter 3.50 also carries
+	// const_finder.dart.snapshot there; prefer such a dir when there is a choice, but do not require it:
+	// 3.50 dropped const_finder (the icon tree shaker reads the compiler's recorded_uses.json instead).
+	fallback := ""
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
 		}
 		candidate := filepath.Join(engineRoot, entry.Name())
-		if fileExists(filepath.Join(candidate, "const_finder.dart.snapshot")) && fileExists(filepath.Join(candidate, "icudtl.dat")) {
+		if !fileExists(filepath.Join(candidate, "icudtl.dat")) {
+			continue
+		}
+		if fileExists(filepath.Join(candidate, "const_finder.dart.snapshot")) {
 			return candidate, nil
 		}
+		if fallback == "" {
+			fallback = candidate
+		}
 	}
-	return "", fmt.Errorf("could not find a host engine dir (with const_finder.dart.snapshot + icudtl.dat) under %s", engineRoot)
+	if fallback != "" {
+		return fallback, nil
+	}
+	return "", fmt.Errorf("could not find a host engine dir (with icudtl.dat) under %s", engineRoot)
+}
+
+// linkOptionalConstFinder links the frontend's const_finder.dart.snapshot into the local host lane when the
+// frontend has one. Flutter before 3.50 shakes icon fonts by running const_finder over the app kernel, so
+// those builds fail without it; Flutter 3.50 removed it (the icon tree shaker reads recorded_uses.json
+// written by the compiler) and never asks for it, so its absence is not an error.
+func linkOptionalConstFinder(hostEngineDir, hostOut string) error {
+	src := filepath.Join(hostEngineDir, "const_finder.dart.snapshot")
+	if !fileExists(src) {
+		return nil
+	}
+	if err := symlinkForce(src, filepath.Join(hostOut, "gen", "const_finder.dart.snapshot")); err != nil {
+		return fmt.Errorf("link stock const_finder.dart.snapshot: %w", err)
+	}
+	return nil
 }
 
 func linkOrCopyFile(src, dst string) error {

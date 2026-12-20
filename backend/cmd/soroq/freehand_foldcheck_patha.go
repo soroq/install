@@ -190,6 +190,9 @@ var freehandDependencyMapEngineRevisions = map[string]string{
 	// (soroqRegisterAliasOverrides), and aliased instances hold a slot the base unboxed tagged
 	// (soroqRegisterAliasTaggedSlots).
 	"soroq.ios_engine.6b182d2c_5a2a6a42.private_state.r76_obfuscation": "3.44.9-private-state-r9-obfuscation",
+	// Fresh engine (2026-12): R76 ported to Flutter 3.50.3 / Dart 3.14.3 (framework 493b58a7, engine
+	// 95122026), one engine for iOS and Android; built from tooling/flutter_matrix/patches/3.50.3.
+	"soroq.ios_engine.493b58a7_95122026.private_state.r76_obfuscation": "3.50.3",
 }
 
 // freehandBasePathA reports whether the base was built by an engine known to carry Path A. Both the

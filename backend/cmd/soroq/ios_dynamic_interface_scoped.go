@@ -816,24 +816,18 @@ func runInterfaceUsageAnalyzer(dart, analyzer, dill string, domain scopedDomain,
 
 // iosToolchainPlatformDill is the platform the BASE BUILD compiles against: the toolchain's own patched
 // SDK (it carries Soroq's dart:_internal / dynamic_modules additions, which the frontend's does not).
+//
+// The bundle's own `platform_strong` artifact, hash-checked against engine.json, comes FIRST. The
+// local-engine layout's flutter_patched_sdk is only a link to it once materializeIOSSoroqPatchedSDK has run
+// -- but the layout links the frontend's STOCK patched SDK there first, so a build that failed between the
+// two steps left a stock platform behind. Trusting the layout path then compiled against a platform without
+// Soroq's hooks ("Method not found: 'soroqRedirectToPatch'") on every later build (seen 2026-12-20 after a
+// layout failure). The layout paths remain only for bundles without the flat artifact.
 func iosToolchainPlatformDill(toolchain string) (string, error) {
 	bundle, err := iosCachedToolchainBundleDir(toolchain)
 	if err != nil {
 		return "", err
 	}
-	for _, rel := range []string{
-		filepath.Join("out", iosLocalEngineTargetName, "flutter_patched_sdk", "platform_strong.dill"),
-		filepath.Join("out", iosLocalEngineTargetName, "flutter_patched_sdk_product", "platform_strong.dill"),
-		filepath.Join("out", iosLocalEngineHostName, "flutter_patched_sdk", "platform_strong.dill"),
-	} {
-		if p := filepath.Join(bundle, rel); fileExists(p) {
-			return p, nil
-		}
-	}
-	// A freshly installed toolchain has not had its local-engine layout materialized yet (that happens in
-	// the build this contract is derived for). The layout's patched SDK platform IS the bundle's own
-	// `platform_strong` artifact (materializeIOSSoroqPatchedSDK links it in), so use it directly --
-	// hash-checked against engine.json exactly as the materializer checks it.
 	flat := filepath.Join(bundle, "platform_strong")
 	if fileExists(flat) {
 		declared, err := iosToolchainDeclaredArtifactSHA(bundle, "platform_strong")
@@ -851,6 +845,15 @@ func iosToolchainPlatformDill(toolchain string) (string, error) {
 			return "", fmt.Errorf("toolchain %s platform_strong is %s but engine.json declares %s", bundle, short12(got), short12(declared))
 		}
 		return flat, nil
+	}
+	for _, rel := range []string{
+		filepath.Join("out", iosLocalEngineTargetName, "flutter_patched_sdk", "platform_strong.dill"),
+		filepath.Join("out", iosLocalEngineTargetName, "flutter_patched_sdk_product", "platform_strong.dill"),
+		filepath.Join("out", iosLocalEngineHostName, "flutter_patched_sdk", "platform_strong.dill"),
+	} {
+		if p := filepath.Join(bundle, rel); fileExists(p) {
+			return p, nil
+		}
 	}
 	return "", fmt.Errorf("no flutter_patched_sdk platform_strong.dill in toolchain %s", bundle)
 }
