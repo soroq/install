@@ -76,6 +76,9 @@ func runFlutterAndroidReleaseBuild(projectDir string, artifactType string, toolc
 	if err != nil {
 		return err
 	}
+	if err := releaseSoroqIsolatedResolution(projectDir); err != nil {
+		return err
+	}
 	// A committed project build script is itself an explicit developer-authored opt-in: run it (and let
 	// --toolchain prefer a cached toolchain over the legacy LOCAL_ENGINE/SOROQ_REPO_ROOT repo discovery).
 	if ok, err := runProjectSoroqAndroidBuildScript(projectDir, target, toolchainVersion, extraArgs); ok || err != nil {

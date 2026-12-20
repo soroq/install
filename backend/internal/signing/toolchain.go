@@ -125,7 +125,13 @@ func (s *ToolchainManifestSigner) SignToolchainManifest(manifestBytes []byte) (s
 // ProductionToolchainPublicKeyHex is the production toolchain PUBLIC key (key id soroq-toolchain-kid-v1).
 // The control plane refuses to register a toolchain or frontend manifest whose signature does not verify
 // under it; the CLI pins the same key (cmd/soroq toolchainPinnedPublicKeyHex, held equal by a test).
-const ProductionToolchainPublicKeyHex = "0c13a40b064f549f817c58a8d4a22b28a38cd0bde7133e73db0040071d770ca1"
+// Rotated 2026-12-19 (seed in backend/docker.env, owner decision).
+const ProductionToolchainPublicKeyHex = "7ec9e5013fab5c63ae6a105bde78701de8774119397cf8f877211ca37f4a28e9"
+
+// LegacyToolchainPublicKeyHex is the key before the 2026-12-19 rotation. Its seed is no longer available, so
+// nothing new can be signed with it; the control plane keeps trusting it only so manifests already
+// registered under it stay valid. The CLI pins only the production key.
+const LegacyToolchainPublicKeyHex = "0c13a40b064f549f817c58a8d4a22b28a38cd0bde7133e73db0040071d770ca1"
 
 // VerifyToolchainManifestSignature verifies a HEX detached signature over the EXACT manifest bytes
 // against a pinned public key (HEX). It returns a precise error on any failure (no partial trust).

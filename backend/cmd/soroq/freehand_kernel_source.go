@@ -12,6 +12,15 @@ package main
 // here walks the AST, so a kernel format change that moves those tables is caught by the magic /
 // version / bounds checks below and turns into an error, which the caller treats as "cannot be
 // precise" and falls back to the conservative rule.
+//
+// Two binary formats are read: 130 and 141. Between them (Dart d684a576..a1c36d80, 13 commits to
+// pkg/kernel/binary.md) every structure this file decodes is byte-identical -- component index,
+// source table, string table, constant table, DartType, the library / class / procedure / field
+// headers up to the name, the library and class indexes, the metadata mappings. The format-141
+// changes all sit inside bodies this reader never walks (LibraryPart.fileUri, Variable /
+// PositionalParameter / NamedParameter nodes, Scope and VariableContext, pattern encoding, flag bit
+// moves). The one change that reaches it is the VM's inferred-type metadata payload
+// (pkg/vm/lib/metadata/inferred_type.dart, upstream 9630300d578): see inferredTypePayload.
 
 import (
 	"encoding/binary"
@@ -23,10 +32,19 @@ import (
 
 const (
 	kernelMagic = 0x90ABCDEF
-	// kernelFormatVersion is the only binary format whose index layout this reader has been checked
-	// against (pkg/kernel/binary.md, BinaryFormatVersion = 130 for Dart d684a576 / Flutter 3.44.9).
+	// kernelFormatVersion is the Dart 3.12 binary format (pkg/kernel/binary.md, BinaryFormatVersion
+	// = 130 for Dart d684a576 / Flutter 3.44.9).
 	kernelFormatVersion = 130
+	// kernelFormatVersion141 is the Dart 3.14 binary format (BinaryFormatVersion = 141 for Dart
+	// a1c36d80 / Flutter 3.50.3). These two are the only formats whose layout this reader has been
+	// checked against; every other version is refused.
+	kernelFormatVersion141 = 141
 )
+
+// kernelFormatKnown reports whether v is a binary format version this reader decodes.
+func kernelFormatKnown(v int) bool {
+	return v == kernelFormatVersion || v == kernelFormatVersion141
+}
 
 // freehandKernel is the decoded view of a base app.dill.
 type freehandKernel struct {
@@ -151,6 +169,7 @@ func parseFreehandKernel(raw []byte) (*freehandKernel, error) {
 	}
 	end := len(raw)
 	components := 0
+	fileVersion := 0 // the format of the first component decoded; every other one must match it
 	for end > 0 {
 		size, err := u32(end - 4)
 		if err != nil {
@@ -171,8 +190,16 @@ func parseFreehandKernel(raw []byte) (*freehandKernel, error) {
 		if magic != kernelMagic {
 			return nil, fmt.Errorf("kernel: bad magic %#x", magic)
 		}
-		if version != kernelFormatVersion {
-			return nil, fmt.Errorf("kernel: format version %d, this reader knows only %d", version, kernelFormatVersion)
+		if !kernelFormatKnown(version) {
+			return nil, fmt.Errorf("kernel: format version %d, this reader knows only %d and %d", version,
+				kernelFormatVersion, kernelFormatVersion141)
+		}
+		// No toolchain concatenates components of different formats; such a file is not one this
+		// reader has been checked against.
+		if fileVersion == 0 {
+			fileVersion = version
+		} else if version != fileVersion {
+			return nil, fmt.Errorf("kernel: components of format versions %d and %d in one file", fileVersion, version)
 		}
 		libCount, err := u32(end - 8)
 		if err != nil {
@@ -275,7 +302,7 @@ func parseFreehandKernel(raw []byte) (*freehandKernel, error) {
 			if rerr != nil {
 				k.tfaErr = rerr
 			} else {
-				k.tfaErr = collectTFAStrings(raw, start, constOff, constIdxOff, payloadOff, mappingOff, strOff,
+				k.tfaErr = collectTFAStrings(raw, version, start, constOff, constIdxOff, payloadOff, mappingOff, strOff,
 					stringsByIndex, ranges, k)
 			}
 		}
@@ -294,16 +321,47 @@ var tfaMetadataTags = map[string]bool{
 	"vm.inferred-return-type.metadata": true,
 }
 
+// InferredType flag bits (pkg/vm/lib/metadata/inferred_type.dart). flagConstant is the same bit in
+// both formats. Bit 6 is the same bit with a different payload: in format 130 it is flagExactType
+// and selects a DartType INSTEAD of a nullable class reference; in format 141 it is flagHasType and
+// selects a DartType or NOTHING (the class reference is gone; 141 adds flagExactClass = 1<<7 and
+// moves flagExactType to 1<<8, neither of which adds payload bytes).
 const (
-	inferredFlagConstant  = 1 << 3
-	inferredFlagExactType = 1 << 6
+	inferredFlagConstant   = 1 << 3
+	inferredFlagExactType  = 1 << 6 // format 130
+	inferredFlagHasType141 = 1 << 6 // format 141
 )
+
+// inferredTypePayload advances r past the head of one InferredType payload of the given format --
+// flags and the type part -- and returns the flags. The constant reference, when flagConstant is
+// set, follows immediately in both formats (then the closure part, which nothing here reads):
+//
+//	130: UInt30 flags; flagExactType ? DartType : CanonicalNameReference concreteClass (nullable)
+//	141: UInt30 flags; flagHasType ? DartType : (nothing)
+func inferredTypePayload(r *kernelReader, version int) int {
+	flags := r.uint()
+	switch version {
+	case kernelFormatVersion:
+		if flags&inferredFlagExactType != 0 {
+			skipDartType(r, 0)
+		} else {
+			r.uint() // nullable concrete class reference
+		}
+	case kernelFormatVersion141:
+		if flags&inferredFlagHasType141 != 0 {
+			skipDartType(r, 0)
+		}
+	default:
+		r.fail("kernel metadata: inferred-type payload of format %d is not understood", version)
+	}
+	return flags
+}
 
 // collectTFAStrings decodes the three inferred-type metadata repositories of one component and adds
 // every string reachable from an inferred constant to out. Any construct it does not understand is an
 // error: the caller then treats every string as possibly inferred.
-func collectTFAStrings(raw []byte, start, constOff, constIdxOff, payloadOff, mappingOff, strOff int, strs []string,
-	ranges *kernelRanges, k *freehandKernel) error {
+func collectTFAStrings(raw []byte, version, start, constOff, constIdxOff, payloadOff, mappingOff, strOff int,
+	strs []string, ranges *kernelRanges, k *freehandKernel) error {
 	out := map[int][]string{} // constant index -> strings reachable from it
 	u32 := func(o int) (int, error) {
 		if o < 0 || o+4 > len(raw) {
@@ -447,12 +505,7 @@ func collectTFAStrings(raw []byte, start, constOff, constIdxOff, payloadOff, map
 					return err
 				}
 				r := &kernelReader{b: raw, off: start + payloadOff + rel}
-				flags := r.uint()
-				if flags&inferredFlagExactType != 0 {
-					skipDartType(r, 0)
-				} else {
-					r.uint() // nullable concrete class reference
-				}
+				flags := inferredTypePayload(r, version)
 				if r.err != nil {
 					return r.err
 				}
@@ -767,6 +820,9 @@ type tfaSink struct {
 // walk: return annotations sit on procedures, argument annotations on member parameters, and a field
 // is recognised by its tag outside any procedure. A misclassification can only ADD a spurious sink
 // (a local taken for a field); it can never hide a real one, because every real field carries tag 4.
+// Field (tag 4) has the same header up to its name in formats 130 and 141. In 141 a local or
+// parameter annotation points at a tagged Variable node (tags 155-163), so the spurious case -- an
+// untagged format-130 variable whose first byte happens to be 4 -- cannot arise there.
 func classifyTFASink(raw []byte, start, nodeOff int, repo string, ranges *kernelRanges, strs []string) tfaSink {
 	level, rng, ok := ranges.innermost(nodeOff)
 	if !ok {

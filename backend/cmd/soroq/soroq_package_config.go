@@ -40,6 +40,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -553,4 +554,44 @@ func pubspecWithAbsolutePathDependencies(text, projectDir string) string {
 		lines[i] = indent + "path: " + filepath.Clean(filepath.Join(projectDir, value))
 	}
 	return strings.Join(lines, "\n")
+}
+
+// releaseSoroqIsolatedResolution hands dependency resolution back to Flutter before an Android build.
+//
+// The iOS build installs a Soroq-resolved package_config.json (generator "soroq": the project's packages
+// plus dynamic_modules) and re-resolves it on every iOS build. Android builds need no Soroq package and
+// rely on `flutter build`'s own implicit `pub get` -- which Flutter SKIPS for a package config written by a
+// third-party generator. In a project built for iOS first, a dependency added later therefore never
+// resolved for Android ("Couldn't resolve the package 'decimal'"), so every Android patch or release that
+// changed dependencies failed (found by the 3.50.3 lifecycle lane, gate 4, 2026-12-20).
+//
+// The file is git-ignored build output that any `pub get` regenerates, and the next iOS build reinstalls
+// its own; a package config pub itself wrote is left alone.
+func releaseSoroqIsolatedResolution(projectDir string) error {
+	// The toolchain-pinned lock is the other half of the iOS isolated resolution. resolveRuntimeGraphPinned
+	// prefers it whenever it exists, so a pin left by an earlier iOS build made the Android dependency check
+	// read a graph without the dependency just added ("decimal is absent from pubspec.lock") even after pub
+	// had resolved it. The Android build's own pub get (with the Soroq frontend's Flutter) writes the lock
+	// that build actually used; the next iOS build re-pins.
+	if err := os.Remove(pinnedLockPath(projectDir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove the iOS-pinned lock %s: %w", pinnedLockPath(projectDir), err)
+	}
+	path := filepath.Join(projectDir, ".dart_tool", "package_config.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	var cfg struct {
+		Generator string `json:"generator"`
+	}
+	if json.Unmarshal(raw, &cfg) != nil || cfg.Generator != "soroq" {
+		return nil
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove the iOS-only Soroq package config %s: %w", path, err)
+	}
+	return nil
 }

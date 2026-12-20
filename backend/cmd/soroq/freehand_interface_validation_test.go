@@ -49,6 +49,20 @@ func TestInterfaceValidation_DynamicCallsAndCompileErrorsAreNotInterfaceRefusals
 	}
 }
 
+// Dart 3.14 (Flutter 3.50) reworded the dynamic-call error. Both new texts must still be counted as
+// dynamic calls, not as unclassified compile errors, and the "discouraged" Warning is not an error.
+func TestInterfaceValidation_Dart314DynamicCallDiagnostics(t *testing.T) {
+	out := strings.Join([]string{
+		"m.dart:4:7: Error: Dynamic calls are not allowed in dynamic modules by default as they increase risks of runtime errors in applications.",
+		"m.dart:9:3: Error: Dynamic call to selector 'toJson' is not allowed in a dynamic module.",
+		"m.dart:1:1: Warning: Dynamic calls are discouraged in dynamic modules as they may fail at runtime if their target is not properly exposed as 'dynamically-callable'.",
+	}, "\n") + "\n"
+	o := classifyInterfaceValidation(out)
+	if o.DynamicCalls != 2 || o.OtherErrors != 0 || len(o.Violations) != 0 {
+		t.Fatalf("want 2 dynamic calls, 0 other errors, 0 violations; got %+v", o)
+	}
+}
+
 func TestInterfaceValidation_OnlyUsageScopedBasesAreGated(t *testing.T) {
 	if p := freehandBaseInterfaceValidationPath("/r", &FreehandBaselineMeta{ContractSchema: freehandContractSchema}); p != "" {
 		t.Fatalf("a v1 base must not be validated (its contract never was): %q", p)

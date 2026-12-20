@@ -40,14 +40,13 @@ import (
 // SOROQ_TOOLCHAIN_SIGNING_SEED / --signing-key-file and is NEVER committed. install verifies every
 // downloaded toolchain manifest signature against THIS key; an unknown/wrong key is refused.
 //
-// PRODUCTION KEY (rotated, T008/WS2). This is now a real production public key: its matching Ed25519
-// seed was minted with `soroq toolchain keygen`, kept OUT-OF-BAND (a 0600 file moved to a secret store),
-// and is NOT committed anywhere in this repo. The previously-pinned value was the pubkey of the COMMITTED
-// test fixture testToolchainSeedB64 (toolchain_cmd_test.go) and was therefore NOT production-safe; it has
-// been retired. The old test seed no longer matches this key, so publish refuses it (publish self-check,
-// toolchain_publish.go) and install refuses any manifest signed by it. See
-// docs/toolchain-signing-key-rotation.md.
-const toolchainPinnedPublicKeyHex = "0c13a40b064f549f817c58a8d4a22b28a38cd0bde7133e73db0040071d770ca1"
+// PRODUCTION KEY (rotated again 2026-12-19 for the fresh Flutter 3.50.3 engine, owner decision). Its Ed25519
+// seed was minted with `soroq toolchain keygen` and, by owner decision, lives in backend/docker.env as
+// SOROQ_TOOLCHAIN_SIGNING_SEED (the repo's env store). The previous key (0c13a40b..., T008/WS2) had an
+// out-of-band seed that is no longer available; it is retired from the CLI. The committed test fixture
+// testToolchainSeedB64 (toolchain_cmd_test.go) still does not match, so publish refuses it and install
+// refuses any manifest signed by it. See docs/toolchain-signing-key-rotation.md.
+const toolchainPinnedPublicKeyHex = "7ec9e5013fab5c63ae6a105bde78701de8774119397cf8f877211ca37f4a28e9"
 
 // toolchainPinnedPublicKeyHexOverride is a TEST-ONLY seam. Production code reads the pinned toolchain
 // public key through pinnedToolchainPublicKeyHex(), which returns this override when a test has installed

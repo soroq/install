@@ -252,9 +252,8 @@ func completeIOSLocalEngineLayout(iosBundleDir, flutterBin string) error {
 	stockLinks := map[string]string{
 		filepath.Join(hostOut, "dart-sdk"):                          filepath.Join(cacheDir, "dart-sdk"),
 		filepath.Join(hostOut, "frontend_server_aot.dart.snapshot"): filepath.Join(darwinHostEngine, "frontend_server_aot.dart.snapshot"),
-		filepath.Join(hostOut, "gen", "const_finder.dart.snapshot"): filepath.Join(darwinHostEngine, "const_finder.dart.snapshot"),
-		// Flutter's icon tree shaker (const_finder above finds the icons, font-subset cuts the font):
-		// release builds shake icon fonts, and without it every build fails in the asset bundle step.
+		// Flutter's icon tree shaker cuts the icon font with font-subset: release builds shake icon fonts,
+		// and without it every build fails in the asset bundle step.
 		filepath.Join(hostOut, "font-subset"):           filepath.Join(darwinHostEngine, "font-subset"),
 		filepath.Join(hostOut, "flutter_patched_sdk"):   filepath.Join(commonEngine, "flutter_patched_sdk"),
 		filepath.Join(targetOut, "flutter_patched_sdk"): filepath.Join(commonEngine, "flutter_patched_sdk"),
@@ -266,6 +265,9 @@ func completeIOSLocalEngineLayout(iosBundleDir, flutterBin string) error {
 		if err := symlinkForce(src, dst); err != nil {
 			return fmt.Errorf("link stock %s: %w", filepath.Base(dst), err)
 		}
+	}
+	if err := linkOptionalConstFinder(darwinHostEngine, hostOut); err != nil {
+		return err
 	}
 	return materializeIOSSoroqPatchedSDK(iosBundleDir, commonEngine, targetOut, hostOut)
 }

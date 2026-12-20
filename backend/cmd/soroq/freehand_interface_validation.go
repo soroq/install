@@ -55,7 +55,17 @@ var interfaceDiagnosticRe = regexp.MustCompile(
 // diagnosticLocationRe recovers `<uri>:<line>:<col>: Error:` from a front-end diagnostic line.
 var diagnosticLocationRe = regexp.MustCompile(`^(\S+?):(\d+):(\d+): Error: `)
 
+// The front end's dynamic-call errors, per Dart version. Dart 3.12 (Flutter 3.44) reported every
+// dynamic call with the first text. Dart 3.14 (Flutter 3.50) reports them with the second when the
+// compile does not pass --allow-dynamic-calls-in-dynamic-modules, and with the third (naming the
+// selector) when it does and the selector is not on the allow list. Its "Dynamic calls are discouraged"
+// message is a Warning, never an Error, so it does not reach this classifier.
 const dynamicCallDiagnostic = "Dynamic calls are not allowed in a dynamic module."
+
+var dynamicCallDiagnosticRe = regexp.MustCompile(
+	`Dynamic calls are not allowed in a dynamic module\.|` +
+		`Dynamic calls are not allowed in dynamic modules by default|` +
+		`Dynamic call to selector '[^']*' is not allowed in a dynamic module\.`)
 
 // interfaceViolation is one framework/SDK declaration a patch uses that the base does not expose.
 type interfaceViolation struct {
@@ -82,7 +92,7 @@ func classifyInterfaceValidation(output string) interfaceValidationOutcome {
 		if !strings.Contains(line, "Error: ") {
 			continue
 		}
-		if strings.Contains(line, dynamicCallDiagnostic) {
+		if dynamicCallDiagnosticRe.MatchString(line) {
 			o.DynamicCalls++
 			continue
 		}
