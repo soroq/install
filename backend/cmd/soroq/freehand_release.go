@@ -907,6 +907,14 @@ func runReleaseIOSEngineBuildFreehand(head, passthrough []string, projectDir, to
 	if err != nil {
 		return err
 	}
+	// An engine declaring soroq_dependency_map_v2 also states, in a sidecar, how many map lines it wrote.
+	depMapCounted, err := toolchainDeclaresDependencyMapCount(toolchain)
+	if err != nil {
+		return fmt.Errorf("read the toolchain's dependency-map capability: %w", err)
+	}
+	if depMapCounted && !depMapDeclared {
+		return fmt.Errorf("toolchain %s declares %s without %s; the line count is only written alongside the dependency map", toolchain, freehandDependencyMapV2Capability, freehandDependencyMapCapability)
+	}
 	// CODE FINGERPRINTS from the same gen_snapshot run (engines declaring soroq_code_fingerprints_v1).
 	passthrough, fpPath, fpDeclared, err := withFreehandCodeFingerprints(projectDir, toolchain, passthrough)
 	if err != nil {
@@ -1043,7 +1051,7 @@ func runReleaseIOSEngineBuildFreehand(head, passthrough []string, projectDir, to
 	// anyway). Any problem with it fails the release before a baseline exists.
 	var depMap *freehandDependencyMapCapture
 	if buildErr == nil && depMapDeclared {
-		if depMap, err = collectFreehandDependencyMap(projectDir, depMapPath, buildStart); err != nil {
+		if depMap, err = collectFreehandDependencyMap(projectDir, depMapPath, buildStart, depMapCounted); err != nil {
 			return fmt.Errorf("freehand build succeeded but its dependency map is unusable; no baseline persisted and no release registered: %w", err)
 		}
 		if fpDeclared {

@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"soroq/backend/internal/signing"
 )
@@ -59,6 +60,9 @@ A verified cache entry short-circuits (offline OK); --force re-downloads.`)
 	}
 	versionDir, err := toolchainVersionDir(version)
 	if err != nil {
+		return err
+	}
+	if err := restoreInterruptedInstallReplace(versionDir); err != nil {
 		return err
 	}
 
@@ -123,6 +127,9 @@ A verified cache entry short-circuits (offline OK); --force re-downloads.`)
 	if strings.TrimSpace(manifest.Archive.URL) == "" {
 		return errors.New("REFUSED: signed manifest has no archive.url to download from")
 	}
+	if err := requireSignedArchiveSize("toolchain", manifest.Archive.CompressedBytes); err != nil {
+		return err
+	}
 	root, err := toolchainsRoot()
 	if err != nil {
 		return err
@@ -146,12 +153,24 @@ A verified cache entry short-circuits (offline OK); --force re-downloads.`)
 		return err
 	}
 
-	tmpArchive, err := os.CreateTemp(root, ".toolchain-archive-*.tar.gz")
+	tmpArchivePath, err := archivePartialPath(root, manifest.Archive.SHA256)
 	if err != nil {
 		return err
 	}
-	tmpArchivePath := tmpArchive.Name()
-	defer os.Remove(tmpArchivePath)
+	removeAbandonedArchivePartials(root, tmpArchivePath, time.Now())
+	tmpArchive, err := os.OpenFile(tmpArchivePath, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		return err
+	}
+	// The partial file outlives this process ONLY when the transfer itself failed: then it is a good
+	// prefix and the next run resumes it. Once the download has ended — verified, refused, or used —
+	// it is removed.
+	keepPartial := false
+	defer func() {
+		if !keepPartial {
+			_ = os.Remove(tmpArchivePath)
+		}
+	}()
 	// Banner + live progress go to STDERR only (never STDOUT); progress is suppressed under --json or a
 	// non-TTY so the machine-readable report on stdout is never corrupted.
 	live := stderrIsTTY() && !*jsonOut
@@ -160,10 +179,11 @@ A verified cache entry short-circuits (offline OK); --force re-downloads.`)
 	gotSHA, gotSize, err := streamDownloadToFile(manifest.Archive.URL, tmpArchive, prog)
 	tmpArchive.Close()
 	if err != nil {
+		keepPartial = true
 		return fmt.Errorf("download toolchain archive: %w", err)
 	}
 	prog.finish()
-	if want := manifest.Archive.CompressedBytes; want > 0 && gotSize != want {
+	if want := manifest.Archive.CompressedBytes; gotSize != want {
 		return fmt.Errorf("REFUSED: toolchain archive size mismatch: manifest=%d downloaded=%d bytes (from %s)", want, gotSize, manifest.Archive.URL)
 	}
 	if !strings.EqualFold(gotSHA, strings.TrimSpace(manifest.Archive.SHA256)) {
@@ -205,12 +225,9 @@ A verified cache entry short-circuits (offline OK); --force re-downloads.`)
 		return fmt.Errorf("REFUSED: %w", err)
 	}
 
-	// 7. Verify passed: atomically swap the temp dir into versionDir (remove stale, rename). Only now is
-	// the last-working toolchain replaced.
-	if err := os.RemoveAll(versionDir); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpDir, versionDir); err != nil {
+	// 7. Verify passed: swap the temp dir into versionDir. Only now is the last-working toolchain
+	// replaced, and it is renamed aside rather than deleted first, so a crash mid-swap loses nothing.
+	if err := replaceInstalledDir(tmpDir, versionDir); err != nil {
 		return err
 	}
 	swapped = true

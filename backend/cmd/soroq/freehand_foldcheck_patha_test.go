@@ -519,6 +519,16 @@ class Home extends StatelessWidget {
 	if err == nil || !strings.Contains(err.Error(), "Title.build") {
 		t.Fatalf("a parameter-propagated constant was accepted: %v", err)
 	}
+	// Rule 0b: the analyzer found that the patched Home.build still passes 'Hello', and nothing else, there.
+	d := decl("method", uri+"::Home::build")
+	d[0].stableConstants = map[string]bool{"Hello": true}
+	if err := assertFreehandNoFoldedValueForBase(pathAMeta(pathATestEngine), dir, d); err != nil {
+		t.Fatalf("an unchanged constant was refused: %v", err)
+	}
+	d[0].stableConstants = map[string]bool{"Goodbye": true}
+	if err := assertFreehandNoFoldedValueForBase(pathAMeta(pathATestEngine), dir, d); err == nil {
+		t.Fatal("another constant's stability lifted the refusal")
+	}
 }
 
 // A site whose declaration cannot be located is refused, and says why.
@@ -773,21 +783,32 @@ func TestR8EngineRevisionsRecord(t *testing.T) {
 	if _, err := os.Stat(root); err != nil {
 		t.Skip("tooling/flutter_matrix/patches is not in this tree")
 	}
-	hunks := []string{
-		`caller_graph_->function().SoroqRecordDependency(function, "inline");`,
-		`parsed_function_->function().SoroqRecordDependency(target, "result");`,
-		"!interface_target.IsNull() && interface_target.SoroqIsPatchable();",
-		"!soroq_patchable_callee) {",
-		`if (dart_function.SoroqIsPatchable()) {` + "\n+    return UncheckedEntryPointStyle::kNone;",
+	// Each entry is one rule the engine must carry, as the alternative spellings it has had.
+	hunks := [][]string{
+		{`caller_graph_->function().SoroqRecordDependency(function, "inline");`},
+		{`parsed_function_->function().SoroqRecordDependency(target, "result");`},
+		// When an instance call's inferred result must NOT be folded into the caller. R8..R76: when the
+		// interface target is patchable. R77 (VM2-04): whenever a patchable member can share the
+		// selector, which also covers a patchable override behind an abstract or SDK interface target.
+		{
+			"!interface_target.IsNull() && interface_target.SoroqIsPatchable();",
+			"interface_target.SoroqUsesTaggedStackConvention());",
+		},
+		{"!soroq_patchable_callee) {"},
+		{`if (dart_function.SoroqIsPatchable()) {` + "\n+    return UncheckedEntryPointStyle::kNone;"},
 	}
 	for rev, label := range freehandDependencyMapEngineRevisions {
 		raw, err := os.ReadFile(filepath.Join(root, label, "dart.patch"))
 		if err != nil {
 			t.Fatalf("%s -> %s: %v", rev, label, err)
 		}
-		for _, h := range hunks {
-			if !strings.Contains(string(raw), h) {
-				t.Errorf("%s (%s) lacks %q", rev, label, h)
+		for _, alternatives := range hunks {
+			found := false
+			for _, h := range alternatives {
+				found = found || strings.Contains(string(raw), h)
+			}
+			if !found {
+				t.Errorf("%s (%s) lacks every spelling of %q", rev, label, alternatives)
 			}
 		}
 	}

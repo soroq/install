@@ -19,7 +19,9 @@ package main
 // A redirect on a changed function F changes nothing inside a caller X that absorbed F's body or result:
 // X runs its own copy. So a patch must replace X too -- recompiled from UNCHANGED source into module
 // bytecode that calls the new F -- and every caller of X that absorbed X, transitively. If any of those
-// callers is not patchable, OTA cannot deliver the change at all and the patch is refused.
+// callers is not patchable, a redirect cannot reach its copy and the patch is refused -- unless the caller is
+// a member of a class the patch replaces whole (the diff's replacedClasses) on a base that activates patches
+// before main(): then no object of the base class exists to run the stale copy.
 //
 // The map is part of the immutable base: written by the release, bound into baseline.json by digest, and
 // required by every patch against a base whose engine declared the capability. A base built WITHOUT the
@@ -34,7 +36,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -42,6 +46,15 @@ import (
 // freehandDependencyMapCapability is the identity capability an engine bundle declares when its
 // gen_snapshot understands --soroq_dependency_map. It is closed-set like every other capability.
 const freehandDependencyMapCapability = "soroq_dependency_map_v1"
+
+// freehandDependencyMapV2Capability is declared (beside v1) by an engine whose gen_snapshot also writes a
+// SIDECAR next to the map, `<map path>.count`: the decimal number of data lines it wrote, then a newline.
+// The map itself keeps the v1 format exactly (released CLIs parse it strictly), so a truncated map -- which
+// is still a well-formed shorter map -- is caught by the count instead. A v1-only engine writes no sidecar.
+const freehandDependencyMapV2Capability = "soroq_dependency_map_v2"
+
+// freehandDependencyMapCountSuffix names the sidecar of an engine-written map.
+const freehandDependencyMapCountSuffix = ".count"
 
 // freehandDependencyMapFile is the canonical map persisted beside the manifest in the immutable baseline.
 const freehandDependencyMapFile = "soroq_dependency_map.tsv"
@@ -96,8 +109,15 @@ func validDependencyIdentity(id string) error {
 // same caller recorded as both patchable and not patchable is NOT legal: the engine would have answered
 // SoroqIsPatchable two ways for one identity.
 func parseFreehandDependencyMap(raw []byte) ([]freehandDependencyEdge, error) {
+	edges, _, err := parseFreehandDependencyMapLines(raw)
+	return edges, err
+}
+
+// parseFreehandDependencyMapLines is parseFreehandDependencyMap that also returns the number of data lines
+// read (duplicates included): the figure an engine's `.count` sidecar states.
+func parseFreehandDependencyMapLines(raw []byte) ([]freehandDependencyEdge, int, error) {
 	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
-		return nil, errors.New("dependency map does not end with a newline (truncated write?)")
+		return nil, 0, errors.New("dependency map does not end with a newline (truncated write?)")
 	}
 	seen := map[string]bool{}
 	callerFlag := map[string]bool{}
@@ -110,31 +130,31 @@ func parseFreehandDependencyMap(raw []byte) ([]freehandDependencyEdge, error) {
 		lineNo++
 		line = strings.TrimSuffix(line, "\n")
 		if strings.Contains(line, "\r") {
-			return nil, fmt.Errorf("dependency map line %d contains a carriage return", lineNo)
+			return nil, 0, fmt.Errorf("dependency map line %d contains a carriage return", lineNo)
 		}
 		f := strings.Split(line, "\t")
 		if len(f) != 4 {
-			return nil, fmt.Errorf("dependency map line %d has %d tab-separated fields, want 4: %q", lineNo, len(f), line)
+			return nil, 0, fmt.Errorf("dependency map line %d has %d tab-separated fields, want 4: %q", lineNo, len(f), line)
 		}
 		why, flag, caller, callee := f[0], f[1], f[2], f[3]
 		if why != "inline" && why != "result" {
-			return nil, fmt.Errorf("dependency map line %d: why %q is not inline|result", lineNo, why)
+			return nil, 0, fmt.Errorf("dependency map line %d: why %q is not inline|result", lineNo, why)
 		}
 		if flag != "0" && flag != "1" {
-			return nil, fmt.Errorf("dependency map line %d: caller-patchable %q is not 0|1", lineNo, flag)
+			return nil, 0, fmt.Errorf("dependency map line %d: caller-patchable %q is not 0|1", lineNo, flag)
 		}
 		if err := validDependencyIdentity(caller); err != nil {
-			return nil, fmt.Errorf("dependency map line %d: caller: %w", lineNo, err)
+			return nil, 0, fmt.Errorf("dependency map line %d: caller: %w", lineNo, err)
 		}
 		if err := validDependencyIdentity(callee); err != nil {
-			return nil, fmt.Errorf("dependency map line %d: callee: %w", lineNo, err)
+			return nil, 0, fmt.Errorf("dependency map line %d: callee: %w", lineNo, err)
 		}
 		if caller == callee {
-			return nil, fmt.Errorf("dependency map line %d records %s absorbing itself", lineNo, caller)
+			return nil, 0, fmt.Errorf("dependency map line %d records %s absorbing itself", lineNo, caller)
 		}
 		patchable := flag == "1"
 		if prev, ok := callerFlag[caller]; ok && prev != patchable {
-			return nil, fmt.Errorf("dependency map records caller %s as both patchable and not patchable", caller)
+			return nil, 0, fmt.Errorf("dependency map records caller %s as both patchable and not patchable", caller)
 		}
 		callerFlag[caller] = patchable
 		e := freehandDependencyEdge{Why: why, CallerPatchable: patchable, Caller: caller, Callee: callee}
@@ -145,7 +165,7 @@ func parseFreehandDependencyMap(raw []byte) ([]freehandDependencyEdge, error) {
 		edges = append(edges, e)
 	}
 	sort.Slice(edges, func(i, j int) bool { return edges[i].line() < edges[j].line() })
-	return edges, nil
+	return edges, lineNo, nil
 }
 
 // renderFreehandDependencyMap is the canonical encoding: sorted, deduplicated, newline-terminated. An
@@ -242,6 +262,59 @@ func toolchainDeclaresDependencyMap(toolchain string) (bool, error) {
 	return engineBundleDeclaresDependencyMap(enginePath)
 }
 
+// toolchainDeclaresDependencyMapCount reports whether the resolved toolchain's engine declares
+// soroq_dependency_map_v2, i.e. writes the `.count` sidecar the release must then find and check.
+func toolchainDeclaresDependencyMapCount(toolchain string) (bool, error) {
+	if strings.TrimSpace(toolchain) == "" {
+		return false, nil
+	}
+	bundleDir, err := iosCachedToolchainBundleDir(toolchain)
+	if err != nil {
+		return false, nil
+	}
+	enginePath := filepath.Join(bundleDir, "engine.json")
+	if _, err := os.Stat(enginePath); os.IsNotExist(err) {
+		return false, nil
+	}
+	return engineBundleDeclaresIdentityCapability(enginePath, freehandDependencyMapV2Capability)
+}
+
+// readFreehandDependencyMapCount reads the sidecar THIS build's gen_snapshot wrote beside the map: decimal
+// digits and one newline, nothing else, and not older than the build.
+func readFreehandDependencyMapCount(mapPath string, buildStart time.Time) (int, error) {
+	p := mapPath + freehandDependencyMapCountSuffix
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return 0, fmt.Errorf("this toolchain's engine declares %s, but the build wrote no line count at %s, so a truncated "+
+			"dependency map could not be told from a complete one: %w", freehandDependencyMapV2Capability, p, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return 0, fmt.Errorf("the dependency-map count at %s is not a regular file", p)
+	}
+	if fi.ModTime().Before(buildStart.Add(-2 * time.Second)) {
+		return 0, fmt.Errorf("the dependency-map count at %s predates this build; refusing to adopt a stale count", p)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return 0, err
+	}
+	text := string(raw)
+	if !strings.HasSuffix(text, "\n") || len(text) < 2 || len(text) > 20 {
+		return 0, fmt.Errorf("the dependency-map count at %s is malformed: %q", p, text)
+	}
+	digits := strings.TrimSuffix(text, "\n")
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			return 0, fmt.Errorf("the dependency-map count at %s is malformed: %q", p, text)
+		}
+	}
+	n, err := strconv.Atoi(digits)
+	if err != nil {
+		return 0, fmt.Errorf("the dependency-map count at %s is malformed: %q", p, text)
+	}
+	return n, nil
+}
+
 func engineBundleDeclaresDependencyMap(enginePath string) (bool, error) {
 	raw, err := os.ReadFile(enginePath)
 	if err != nil {
@@ -298,6 +371,10 @@ func prepareFreehandDependencyMap(projectDir string) (string, error) {
 	}
 	if _, err := os.Lstat(p); err == nil {
 		return "", fmt.Errorf("a stale dependency map is still present at %s", p)
+	}
+	// The same for the line-count sidecar a soroq_dependency_map_v2 engine writes beside it.
+	if err := os.Remove(p + freehandDependencyMapCountSuffix); err != nil && !os.IsNotExist(err) {
+		return "", fmt.Errorf("remove the stale dependency-map count %s: %w", p+freehandDependencyMapCountSuffix, err)
 	}
 	return p, nil
 }
@@ -406,7 +483,21 @@ func containsFlagToken(l, want string) bool {
 // That is only indistinguishable from "gen_snapshot never received the flag" if nothing else is checked,
 // and the second case is a base that may have inlined with no record. So a missing file becomes an EMPTY
 // map only when this build's log shows gen_snapshot running with the flag; otherwise the release fails.
-func collectFreehandDependencyMap(projectDir, mapPath string, buildStart time.Time) (*freehandDependencyMapCapture, error) {
+//
+// requireCount is set for an engine declaring soroq_dependency_map_v2: the `.count` sidecar must exist and
+// equal the number of data lines read (0 when gen_snapshot wrote no map), or the release fails. The count is
+// checked here, where the engine-written file is first read; from then on the baseline protects the
+// CANONICAL map (deduplicated, sorted) by its own digest and edge count, to which the raw count no longer
+// applies, so the sidecar is not persisted.
+func collectFreehandDependencyMap(projectDir, mapPath string, buildStart time.Time, requireCount bool) (*freehandDependencyMapCapture, error) {
+	written := -1
+	if requireCount {
+		n, err := readFreehandDependencyMapCount(mapPath, buildStart)
+		if err != nil {
+			return nil, err
+		}
+		written = n
+	}
 	fi, err := os.Lstat(mapPath)
 	switch {
 	case err == nil:
@@ -420,12 +511,21 @@ func collectFreehandDependencyMap(projectDir, mapPath string, buildStart time.Ti
 		if err != nil {
 			return nil, err
 		}
-		edges, err := parseFreehandDependencyMap(raw)
+		edges, lines, err := parseFreehandDependencyMapLines(raw)
 		if err != nil {
 			return nil, fmt.Errorf("the dependency map gen_snapshot wrote is malformed: %w", err)
 		}
+		if requireCount && lines != written {
+			return nil, fmt.Errorf("the dependency map at %s has %d line(s) but gen_snapshot says it wrote %d (%s): the map is "+
+				"truncated or was not written by this build, and a patch expanded over it could miss a caller",
+				mapPath, lines, written, mapPath+freehandDependencyMapCountSuffix)
+		}
 		return &freehandDependencyMapCapture{Canonical: renderFreehandDependencyMap(edges), Edges: len(edges)}, nil
 	case os.IsNotExist(err):
+		if requireCount && written != 0 {
+			return nil, fmt.Errorf("gen_snapshot says it wrote %d dependency-map line(s) (%s) but there is no map at %s",
+				written, mapPath+freehandDependencyMapCountSuffix, mapPath)
+		}
 		ok, logPath, lerr := freehandBuildLogShowsDependencyMapFlag(projectDir, mapPath, buildStart.Add(-2*time.Second))
 		if lerr != nil {
 			return nil, fmt.Errorf("the build produced no dependency map and its build log could not be read: %w", lerr)
@@ -542,11 +642,74 @@ type FreehandDependencyAbsorb struct {
 	Callee string `json:"callee"`
 }
 
+// freehandDependencyMapForDiff is the path of the base's dependency map to hand to the analyzer's diff, or
+// "" when the diff must not use it: the base records none, or it does not activate patches before main()
+// (the closure then honours no delivery of a private absorber, so there is nothing to ask for). The map is
+// verified against the baseline later, by the expansion; the analyzer only ever ADDS deliveries, and the
+// closure lifts a refusal only for a caller of the VERIFIED map that the diff lists.
+func freehandDependencyMapForDiff(base *FreehandBaselineMeta, relDir string) string {
+	if declared, err := baseDeclaresDependencyMap(base); err != nil || !declared {
+		return ""
+	}
+	if base.ColdStartOrdering != freehandOrderingActivateBeforeMain {
+		return ""
+	}
+	p := filepath.Join(relDir, freehandDependencyMapFile)
+	if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
+		return ""
+	}
+	return p
+}
+
+// freehandDependencyRefusal is one absorber a patch cannot replace: Caller holds a copy of Callee (Why is
+// "inline" or "result"), and Origin is the changed identity whose closure reached Callee.
+type freehandDependencyRefusal struct {
+	Why    string
+	Caller string
+	Callee string
+	Origin string
+}
+
+// freehandPrivateKeyRe matches the VM's library-private suffix in an engine identity (`_run@275303817`).
+var freehandPrivateKeyRe = regexp.MustCompile(`@[0-9]+`)
+
+// freehandCallerClassKey is the analyzer's `<library>::<class>` key of an engine caller identity (the
+// private-key suffix removed), or "" for a top-level function.
+func freehandCallerClassKey(caller string) string {
+	lib, cls, _, err := splitIdentity(caller)
+	if err != nil || cls == "" {
+		return ""
+	}
+	return lib + "::" + freehandPrivateKeyRe.ReplaceAllString(cls, "")
+}
+
+// freehandUnmangledIdentity is an engine identity in the analyzer's form (private-key suffixes removed from
+// the class and member; the library URI is left alone).
+func freehandUnmangledIdentity(id string) string {
+	lib, cls, member, err := splitIdentity(id)
+	if err != nil {
+		return id
+	}
+	return lib + "::" + freehandPrivateKeyRe.ReplaceAllString(cls, "") + "::" + freehandPrivateKeyRe.ReplaceAllString(member, "")
+}
+
 // freehandDependencyClosure computes, over the map, every caller that must be replaced along with the
 // changed set: repeatedly add each caller X with an edge X -> c for c already in the set. It returns the
-// added callers (sorted, with the edges that reached each) and one refusal per non-patchable caller that
-// absorbed something in the set. Cycles terminate because a caller joins the set once.
-func freehandDependencyClosure(edges []freehandDependencyEdge, changed []string) ([]FreehandDependencyMapCaller, []string) {
+// added callers (sorted, with the edges that reached each), one refusal per non-patchable caller that
+// absorbed something in the set, and the non-patchable absorbers that need no replacement because their
+// class is in replacedClasses. Cycles terminate because a caller joins the set once.
+//
+// replacedClasses are the `<library>::<class>` keys the module replaces WHOLE (the diff's
+// replacedClasses): the analyzer patched every construction site to build the module's class, whose members
+// are compiled from the candidate and call the new callee. The base's copy of such a member -- the one
+// holding the stale inlined code -- then runs only on objects created before the patch activated, so the
+// caller passes it only for a base that activates patches before main().
+//
+// delivered are the non-patchable absorbers the analyzer's diff delivers by other means (the diff's
+// dependencyMapAbsorbersDelivered, keyed by identity without private-key suffixes). They pass on the same
+// condition, and are returned with the replaced-class members.
+func freehandDependencyClosure(edges []freehandDependencyEdge, changed []string, replacedClasses, delivered map[string]bool) (
+	[]FreehandDependencyMapCaller, []freehandDependencyRefusal, []string) {
 	byCallee := map[string][]freehandDependencyEdge{}
 	for _, e := range edges {
 		byCallee[e.Callee] = append(byCallee[e.Callee], e)
@@ -562,22 +725,22 @@ func freehandDependencyClosure(edges []freehandDependencyEdge, changed []string)
 		}
 	}
 	added := map[string]*FreehandDependencyMapCaller{}
-	refusals := map[string]bool{}
+	refusals := map[freehandDependencyRefusal]bool{}
+	inReplaced := map[string]bool{}
 	for len(queue) > 0 {
 		c := queue[0]
 		queue = queue[1:]
 		for _, e := range byCallee[c] {
 			if !e.CallerPatchable {
-				var msg string
-				if e.Why == "result" {
-					msg = fmt.Sprintf("%s's result was folded into %s, which OTA cannot replace; ship a store release", e.Callee, e.Caller)
-				} else {
-					msg = fmt.Sprintf("%s was inlined into %s, which OTA cannot replace; ship a store release", e.Callee, e.Caller)
+				if k := freehandCallerClassKey(e.Caller); k != "" && replacedClasses[k] {
+					inReplaced[e.Caller] = true
+					continue
 				}
-				if o := origin[c]; o != c {
-					msg += fmt.Sprintf(" (reached from the changed %s)", o)
+				if delivered[freehandUnmangledIdentity(e.Caller)] {
+					inReplaced[e.Caller] = true
+					continue
 				}
-				refusals[msg] = true
+				refusals[freehandDependencyRefusal{Why: e.Why, Caller: e.Caller, Callee: e.Callee, Origin: origin[c]}] = true
 				continue
 			}
 			if a, ok := added[e.Caller]; ok {
@@ -606,12 +769,84 @@ func freehandDependencyClosure(edges []freehandDependencyEdge, changed []string)
 		out = append(out, *a)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Identity < out[j].Identity })
-	msgs := make([]string, 0, len(refusals))
-	for m := range refusals {
-		msgs = append(msgs, m)
+	refused := make([]freehandDependencyRefusal, 0, len(refusals))
+	for r := range refusals {
+		refused = append(refused, r)
 	}
-	sort.Strings(msgs)
-	return out, msgs
+	sort.Slice(refused, func(i, j int) bool {
+		a, b := refused[i], refused[j]
+		if a.Callee != b.Callee {
+			return a.Callee < b.Callee
+		}
+		if a.Caller != b.Caller {
+			return a.Caller < b.Caller
+		}
+		if a.Why != b.Why {
+			return a.Why < b.Why
+		}
+		return a.Origin < b.Origin
+	})
+	replaced := make([]string, 0, len(inReplaced))
+	for id := range inReplaced {
+		replaced = append(replaced, id)
+	}
+	sort.Strings(replaced)
+	return out, refused, replaced
+}
+
+// freehandExclusionReasons maps the analyzer's reason codes for "not in the patchable manifest" to what
+// they mean for a developer. A code not listed here is printed as it is.
+var freehandExclusionReasons = map[string]string{
+	"private-name-mangling-pending-engine-scrub": "it is a library-private member, and this base's engine cannot redirect private members",
+	"abstract": "it is abstract",
+	"external": "it is external (implemented outside Dart)",
+	"extension-naming-pending-runtime-fixture": "it is an extension member, which this base's engine cannot redirect",
+	"unrecognized-initializer-shape":           "its initializer list has a shape the analyzer cannot reproduce exactly",
+}
+
+// message renders one refusal. reason is the analyzer's exclusion code for the caller from the base's
+// symbol graph ("" when the caller is not a declaration the analyzer enumerated: framework, SDK or
+// package code outside the app's patchable scope).
+func (r freehandDependencyRefusal) message(reason string) string {
+	var msg string
+	if r.Why == "result" {
+		msg = fmt.Sprintf("%s's result was folded into %s", r.Callee, r.Caller)
+	} else {
+		msg = fmt.Sprintf("%s was inlined into %s", r.Callee, r.Caller)
+	}
+	switch {
+	case reason == "":
+		msg += ", which a patch cannot replace: it is not app code this base made patchable"
+	case freehandExclusionReasons[reason] != "":
+		msg += ", which a patch cannot replace: " + freehandExclusionReasons[reason]
+	default:
+		msg += ", which a patch cannot replace: the analyzer excluded it from this base's patchable set (" + reason + ")"
+	}
+	if r.Origin != r.Callee {
+		msg += fmt.Sprintf(" (reached from the changed %s)", r.Origin)
+	}
+	return msg
+}
+
+// loadBaseExclusionReasons reads, from the base's own symbol graph, why each declaration that is not
+// patchable was excluded, keyed by its unmangled identity. It only words a refusal, so a base without a
+// readable graph yields no reasons rather than a different error.
+func loadBaseExclusionReasons(relDir string) map[string]string {
+	raw, err := os.ReadFile(filepath.Join(relDir, "symbol_graph.json"))
+	if err != nil {
+		return nil
+	}
+	symbols, err := parseFreehandSymbolGraph(raw)
+	if err != nil {
+		return nil
+	}
+	out := map[string]string{}
+	for _, sym := range symbols {
+		if !sym.Patchable && sym.ExcludedReason != "" {
+			out[sym.ManifestLine] = sym.ExcludedReason
+		}
+	}
+	return out
 }
 
 // freehandKernelSymbol is one declaration from the analyzer's symbol graph (identity schema v1).
@@ -624,6 +859,8 @@ type freehandKernelSymbol struct {
 	SignatureDigest string `json:"signatureDigest"`
 	ManifestLine    string `json:"manifestLine"`
 	Patchable       bool   `json:"patchable"`
+	// ExcludedReason is the analyzer's reason code for a declaration it left out of the patchable manifest.
+	ExcludedReason string `json:"excludedReason"`
 }
 
 // freehandResolvedIdentity is the frozen v1 key + semantic kind of a manifest identity in the CANDIDATE
@@ -774,7 +1011,8 @@ func assertNoClassLayoutChange(base, candidate []freehandKernelSymbol, receivers
 //
 // A base without the capability returns (nil, nil) and touches nothing, so its patches are byte-for-byte
 // what they were. A base with a map: the closure over the map is computed from the changed-patchable
-// identities; any non-patchable absorber refuses the patch; every added caller is appended to the diff's
+// identities; a non-patchable absorber refuses the patch (naming the analyzer's reason it is not patchable)
+// unless its class is replaced whole on a base that activates before main(); every added caller is appended to the diff's
 // `changed` array as a changed PATCHABLE declaration (its candidate source equals its base source, which
 // is the point: its bytecode calls the NEW callee instead of running the old inlined copy), and the diff
 // JSON the synthesizer reads is rewritten to match.
@@ -802,10 +1040,40 @@ func expandFreehandChangedSetOverDependencyMap(base *FreehandBaselineMeta, relDi
 	for _, d := range decls {
 		changed = append(changed, d.manifestLine)
 	}
-	added, refusals := freehandDependencyClosure(edges, changed)
+	// A replaced class answers for its members only on a base that activates patches before main(): on any
+	// other, objects the app created before activation keep running the base's copies.
+	// The same holds for a private function the module carries: a closure of the base's copy taken before
+	// activation would keep running it.
+	replacedClasses, delivered := map[string]bool{}, map[string]bool{}
+	if base.ColdStartOrdering == freehandOrderingActivateBeforeMain {
+		for _, k := range rep.ReplacedClasses {
+			replacedClasses[k] = true
+		}
+		for _, d := range rep.DependencyMapAbsorbersDelivered {
+			delivered[d.Caller] = true
+		}
+	}
+	added, refusals, inReplaced := freehandDependencyClosure(edges, changed, replacedClasses, delivered)
 	if len(refusals) > 0 {
-		return nil, fmt.Errorf("the base's compiler copied changed code into code a patch cannot replace (dependency map):\n  - %s",
-			strings.Join(refusals, "\n  - "))
+		reasons := loadBaseExclusionReasons(relDir)
+		msgs := make([]string, 0, len(refusals))
+		for _, r := range refusals {
+			msgs = append(msgs, r.message(reasons[freehandUnmangledIdentity(r.Caller)]))
+		}
+		tried := ""
+		if rep.DependencyMapAbsorbersUndeliverable != "" {
+			tried = "  Delivering those copies with the patch was tried and is not possible: " + rep.DependencyMapAbsorbersUndeliverable + "\n"
+		}
+		return nil, fmt.Errorf("the base's compiler copied changed code into code a patch cannot replace (dependency map):\n  - %s\n%s"+
+			"  A patch can change a function only where the base calls it; these copies stay as the base compiled them. "+
+			"Keep the listed changed function(s) as the base has them and put the new behaviour in code a patch can replace, "+
+			"or deliver this change with a store release",
+			strings.Join(dedupeStrings(msgs), "\n  - "), tried)
+	}
+	if len(inReplaced) > 0 {
+		fmt.Fprintf(os.Stdout, "dependency map: %d private member(s) that absorbed changed code are delivered by this patch "+
+			"(their class is replaced whole, or the module carries them and every referrer is patched): %s\n",
+			len(inReplaced), strings.Join(inReplaced, ", "))
 	}
 	if len(added) == 0 {
 		return nil, nil

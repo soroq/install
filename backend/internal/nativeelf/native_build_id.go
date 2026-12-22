@@ -116,6 +116,35 @@ func NativeLibrariesMatchIgnoringBuildID(base []byte, candidate []byte) bool {
 	return baseDigest == candidateDigest
 }
 
+// GNUBuildID returns the NT_GNU_BUILD_ID descriptor of an ELF file as lowercase hex.
+//
+// Stripping rewrites a library's section table and drops its symbols but keeps the build-id note, so
+// the build-id identifies "the same link output" across a strip where a byte digest cannot: Android's
+// Gradle plugin strips libapp.so on its way into the APK/AAB, and the packaged file is several
+// megabytes smaller than the one the Dart compiler wrote, with the same build-id.
+//
+// It reports false when the file cannot be parsed as ELF, carries no build-id note, carries an empty
+// one, or carries two that disagree. In each case there is no single identity, and a caller must not
+// treat the library as identified.
+func GNUBuildID(raw []byte) (string, bool) {
+	descriptors, ok := gnuBuildIDDescriptorRanges(raw)
+	if !ok || len(descriptors) == 0 {
+		return "", false
+	}
+	id := ""
+	for _, descriptor := range descriptors {
+		if descriptor.size == 0 {
+			return "", false
+		}
+		current := hex.EncodeToString(raw[descriptor.offset : descriptor.offset+descriptor.size])
+		if id != "" && current != id {
+			return "", false
+		}
+		id = current
+	}
+	return id, true
+}
+
 // buildIDNoteDescriptor is the file range covered by one build-id descriptor.
 type buildIDNoteDescriptor struct {
 	offset uint64

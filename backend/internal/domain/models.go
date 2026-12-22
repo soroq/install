@@ -608,6 +608,10 @@ func (r Role) AtLeast(want Role) bool {
 
 func (r Role) Valid() bool { return r.rank() > 0 }
 
+// Outranks reports whether r carries strictly more authority than other. An unrecognised role outranks
+// nobody, for the same reason AtLeast refuses it.
+func (r Role) Outranks(other Role) bool { return r.rank() > other.rank() }
+
 // Organization owns apps on behalf of more than one person.
 type Organization struct {
 	ID          string    `json:"id"`

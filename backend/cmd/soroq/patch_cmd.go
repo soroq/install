@@ -583,6 +583,10 @@ func runPatchAndroid(args []string) error {
 	}
 	configureCLIOutput(*verbose, *quiet, *jsonOut)
 	defer resetCLIOutput()
+	// --release-id names an existing release and is not checked; --patch-id names a new patch.
+	if err := validateNewID("patch-id", *patchID); err != nil {
+		return err
+	}
 	flutterBuildArgs := fs.Args()
 	// [soroq] Android obfuscation is decided from the BASE release's record once it is known
 	// (android_obfuscation_seed.go): an obfuscated base needs a seeded, verified candidate.
@@ -866,9 +870,11 @@ func runPatchAndroid(args []string) error {
 		} else if err != nil {
 			return err
 		}
-		// A flavored build that landed nowhere Soroq looks must not be replaced by a leftover.
-		if flavor.Name != "" && candidateBuildRan && !candidateFromLastRelease {
-			if err := guardStaleDiscoveredArtifact(resolvedCandidateArtifactPath, candidateBuildStartedAt); err != nil {
+		// A build that landed nowhere Soroq looks must not be replaced by a leftover — with or without
+		// a flavor: unflavored discovery skips the base's own path and takes the next compatible file,
+		// which after an up-to-date or relocated build is an artifact from some earlier build.
+		if candidateBuildRan && !candidateFromLastRelease {
+			if err := guardStaleDiscoveredArtifact(status.ProjectDir, flavor.Name, resolvedCandidateArtifactPath, candidateBuildStartedAt, flutterBuildArgs, explicitPatchArtifactCommand); err != nil {
 				return err
 			}
 		}
@@ -931,6 +937,16 @@ func runPatchAndroid(args []string) error {
 		licenseDelta, err := assertAndroidDependencyDeliverable(status.ProjectDir, resolvedBaseArtifactPath, resolvedCandidateArtifactPath)
 		if err != nil {
 			return err
+		}
+		// Kotlin/Java-only plugin changes move no native library and no asset, so the artifact gate
+		// above cannot see them. The project's plugin set describes the candidate only when Soroq
+		// built that candidate from this project in this run.
+		candidateBuiltHere := candidateBuildRan ||
+			(candidateArtifactResolvedEarly && strings.TrimSpace(*candidateArtifactPath) == "" && *buildBeforeDiscover)
+		if candidateBuiltHere && !candidateFromLastRelease {
+			if err := assertAndroidPluginSetUnchanged(status.ProjectDir, resolvedReleaseID); err != nil {
+				return err
+			}
 		}
 		if w := licenseDelta.Warning(); w != "" {
 			fmt.Fprintln(os.Stderr, w)
@@ -1134,6 +1150,8 @@ func publishAndroidCodePatch(options publishAndroidCodePatchOptions) error {
 		ReleaseID:         options.ReleaseID,
 		OutputPath:        filepath.Join(options.WorkDir, "preflight-code.zip"),
 		CodeDeltaStrategy: options.CodeDeltaStrategy,
+		// The control plane signs the manifest devices fetch (ManifestSigningKeyID above).
+		Unsigned: true,
 	}); err != nil {
 		return err
 	}
@@ -1168,6 +1186,8 @@ func publishAndroidCodePatch(options publishAndroidCodePatchOptions) error {
 		ReleaseID:         patch.ReleaseID,
 		OutputPath:        filepath.Join(options.WorkDir, patch.ID+"-code.zip"),
 		CodeDeltaStrategy: options.CodeDeltaStrategy,
+		// The control plane signs the manifest devices fetch (ManifestSigningKeyID above).
+		Unsigned: true,
 	})
 	if err != nil {
 		return err
@@ -1299,10 +1319,8 @@ func resolveCandidateArtifactForReleaseSelection(
 	if err != nil {
 		return "", err
 	}
-	if flavor != "" {
-		if err := guardStaleDiscoveredArtifact(artifactPath, buildStartedAt); err != nil {
-			return "", err
-		}
+	if err := guardStaleDiscoveredArtifact(projectDir, flavor, artifactPath, buildStartedAt, flutterBuildArgs, explicitPatchArtifactCommand); err != nil {
+		return "", err
 	}
 	return artifactPath, nil
 }
@@ -1516,6 +1534,9 @@ func runPatchIOS(args []string) error {
 	if err := refuseUnconsumedArguments("patch ios", fs.Args(), nil); err != nil {
 		return err
 	}
+	if err := validateNewID("patch-id", *patchID); err != nil {
+		return err
+	}
 	if strings.TrimSpace(*configFilePath) == "" {
 		return errors.New("--config-file is required")
 	}
@@ -1721,6 +1742,9 @@ func runPatchConfig(args []string) error {
 	if err := refuseUnconsumedArguments("patch config", fs.Args(), nil); err != nil {
 		return err
 	}
+	if err := validateNewID("patch-id", *patchID); err != nil {
+		return err
+	}
 	if strings.TrimSpace(*configFilePath) == "" || strings.TrimSpace(*releaseID) == "" {
 		return errors.New("--config-file and --release-id are required")
 	}
@@ -1831,7 +1855,14 @@ func runPatchConfig(args []string) error {
 }
 
 func defaultPatchID(appID, channel string) string {
-	return slugifyReleaseID(fmt.Sprintf("%s-%s-patch-%d", appID, channel, time.Now().Unix()))
+	return defaultPatchIDAt(appID, channel, time.Now())
+}
+
+// defaultPatchIDAt is defaultPatchID with the clock passed in, so the id is a pure function of its
+// inputs.
+func defaultPatchIDAt(appID, channel string, now time.Time) string {
+	raw := fmt.Sprintf("%s-%s-patch-%d", appID, channel, now.Unix())
+	return generatedID(raw, slugifyReleaseID(raw))
 }
 
 func readConfigPatchFile(path string) ([]byte, string, error) {

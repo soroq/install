@@ -36,8 +36,11 @@ const catalogSchema = "soroq.catalog.v1"
 // catalogDoc is the CLI view of the signed soroq.catalog.v1 document. platforms maps a platform id
 // ("android" | "ios") to the versions setup should install for it.
 type catalogDoc struct {
-	Schema    string                     `json:"schema"`
-	Platforms map[string]catalogPlatform `json:"platforms"`
+	Schema string `json:"schema"`
+	// GeneratedAt is the publish time the signer wrote. It is compared with the newest one this
+	// machine has accepted (catalog_freshness.go); empty on catalogs signed before the field existed.
+	GeneratedAt string                     `json:"generated_at"`
+	Platforms   map[string]catalogPlatform `json:"platforms"`
 }
 
 // catalogPlatform is a single platform entry: the frontend + toolchain versions to resolve + install.
@@ -88,7 +91,15 @@ func fetchVerifiedCatalog(base string) (catalogDoc, error) {
 	// 3. ONLY AFTER verify passes: parse + schema-gate. This is what refuses a validly-signed but
 	//    WRONG-SCHEMA document (e.g. a toolchain/frontend manifest served here) — the raw-bytes verify
 	//    above has no domain separation, so the schema check is the domain boundary.
-	return parseVerifiedCatalog(catalogBytes)
+	doc, err := parseVerifiedCatalog(catalogBytes)
+	if err != nil {
+		return catalogDoc{}, err
+	}
+	// 4. A valid signature on an OLD catalog is a replay, not a catalog.
+	if err := enforceCatalogFreshness(base, "v1", doc.GeneratedAt); err != nil {
+		return catalogDoc{}, err
+	}
+	return doc, nil
 }
 
 // parseVerifiedCatalog parses catalog bytes whose signature has ALREADY been verified, and enforces the

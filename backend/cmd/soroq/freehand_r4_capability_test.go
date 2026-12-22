@@ -28,7 +28,11 @@ func TestR4IntroducesNoNewCapability(t *testing.T) {
 	// soroq_callgraph_v1 and soroq_entry_swap_v1 (the compiled call graph; swapping a base function's entry). r4
 	// still adds none, which is what this asserts -- the set is the three r3 names plus those, and
 	// nothing else.
-	if len(freehandKnownIdentityCapabilities) != 19 || !freehandKnownIdentityCapabilities[freehandDependencyMapCapability] ||
+	// The next engine adds two: soroq_code_fingerprints_v2 (the fingerprint covers the value of every unboxed
+	// constant) and soroq_dependency_map_v2 (gen_snapshot writes the map's line count beside it).
+	if len(freehandKnownIdentityCapabilities) != 21 || !freehandKnownIdentityCapabilities[freehandDependencyMapCapability] ||
+		!freehandKnownIdentityCapabilities[freehandDependencyMapV2Capability] ||
+		!freehandKnownIdentityCapabilities[freehandCodeFingerprintsV2Capability] ||
 		!freehandKnownIdentityCapabilities[freehandTaggedStackBoundaryCapability] ||
 		!freehandKnownIdentityCapabilities[freehandFieldLayoutCapability] ||
 		!freehandKnownIdentityCapabilities[freehandCallGraphCapability] ||
@@ -42,7 +46,7 @@ func TestR4IntroducesNoNewCapability(t *testing.T) {
 		!freehandKnownIdentityCapabilities[freehandBytecodeFfiCapability] ||
 		!freehandKnownIdentityCapabilities[freehandIntrinsicOpsCapability] ||
 		!freehandKnownIdentityCapabilities[freehandDispatchRegistersCapability] {
-		t.Fatalf("the closed set has %d entries, want the 3 r3 names plus the r6, r8, two r9, the r11, the two r12, the r13 to r23 ones: %v",
+		t.Fatalf("the closed set has %d entries, want the 3 r3 names plus the r6, r8, two r9, the r11, the two r12, the r13 to r23 ones and the two v2 names: %v",
 			len(freehandKnownIdentityCapabilities), freehandKnownIdentityCapabilities)
 	}
 	if !freehandKnownIdentityCapabilities[freehandObfuscatedIdentityTranslationCapability] {
@@ -144,7 +148,11 @@ func TestR5KeepsTheR4CapabilityContract(t *testing.T) {
 	// soroq_tagged_stack_boundary_v1, to eight only in R11, by soroq_field_layout_v1, and to ten only in R12, by soroq_callgraph_v1 and
 	// soroq_entry_swap_v1 -- each a
 	// behaviour that can be pointed at.
-	if len(freehandKnownIdentityCapabilities) != 19 || !freehandKnownIdentityCapabilities[freehandDependencyMapCapability] ||
+	// The next engine adds two: soroq_code_fingerprints_v2 (the fingerprint covers the value of every unboxed
+	// constant) and soroq_dependency_map_v2 (gen_snapshot writes the map's line count beside it).
+	if len(freehandKnownIdentityCapabilities) != 21 || !freehandKnownIdentityCapabilities[freehandDependencyMapCapability] ||
+		!freehandKnownIdentityCapabilities[freehandDependencyMapV2Capability] ||
+		!freehandKnownIdentityCapabilities[freehandCodeFingerprintsV2Capability] ||
 		!freehandKnownIdentityCapabilities[freehandTaggedStackBoundaryCapability] ||
 		!freehandKnownIdentityCapabilities[freehandFieldLayoutCapability] ||
 		!freehandKnownIdentityCapabilities[freehandCallGraphCapability] ||
@@ -158,7 +166,7 @@ func TestR5KeepsTheR4CapabilityContract(t *testing.T) {
 		!freehandKnownIdentityCapabilities[freehandBytecodeFfiCapability] ||
 		!freehandKnownIdentityCapabilities[freehandIntrinsicOpsCapability] ||
 		!freehandKnownIdentityCapabilities[freehandDispatchRegistersCapability] {
-		t.Fatalf("the closed capability set is %v, want the 3 r3 names plus the r6, r8, two r9, the r11, the two r12, the r13 to r23 ones", freehandKnownIdentityCapabilities)
+		t.Fatalf("the closed capability set is %v, want the 3 r3 names plus the r6, r8, two r9, the r11, the two r12, the r13 to r23 ones and the two v2 names", freehandKnownIdentityCapabilities)
 	}
 	if !freehandKnownIdentityCapabilities[freehandObfuscatedIdentityTranslationCapability] {
 		t.Fatalf("the closed set lost the r6 capability %q", freehandObfuscatedIdentityTranslationCapability)

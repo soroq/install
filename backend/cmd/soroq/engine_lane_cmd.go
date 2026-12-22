@@ -165,6 +165,11 @@ func runReleaseIOSEngineBuild(args []string) error {
 	if strings.TrimSpace(toolchain) == "" {
 		return errors.New("`soroq release ios --engine --build` requires --toolchain <version> (the cached iOS toolchain installed by `soroq toolchain install`)")
 	}
+	if releaseID, ok := flagValue(head, "release-id"); ok {
+		if err := validateNewReleaseID(projectDir, "ios", releaseID); err != nil {
+			return err
+		}
+	}
 	if _, ok := flagValue(head, "app-dill"); ok {
 		return errors.New("with --build, app.dill is produced by the build; do not also pass --app-dill")
 	}

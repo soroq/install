@@ -267,6 +267,9 @@ func runReleaseAndroid(args []string) error {
 	}
 	configureCLIOutput(*verbose, *quiet, *jsonOut)
 	defer resetCLIOutput()
+	if err := validateNewReleaseID(*projectDir, "android", *releaseID); err != nil {
+		return err
+	}
 	flutterBuildArgs := fs.Args()
 	// [soroq] Android obfuscation is decided below, once the toolchain is resolved: it is permitted
 	// only when that toolchain can seed a patch from this base's map (android_obfuscation_seed.go).
@@ -326,6 +329,10 @@ func runReleaseAndroid(args []string) error {
 	var soroqBuildStartedAt time.Time
 	var obfPlan *androidObfuscationPlan
 	if resolvedArtifactPath == "" && *buildBeforeDiscover {
+		// A --version the build cannot produce is refused now, not after the build has run.
+		if err := refuseVersionOverrideThePubspecContradicts(filepath.Join(status.ProjectDir, "pubspec.yaml"), *version, flutterBuildArgs); err != nil {
+			return err
+		}
 		if envErr := androidReleaseEnvGuardFn(resolvedToolchainVersion, flutterBuildArgs); envErr != nil {
 			return envErr
 		}
@@ -414,7 +421,7 @@ func runReleaseAndroid(args []string) error {
 			return err
 		}
 		// Soroq built; the file it just found must be one THIS build produced.
-		if err := guardStaleDiscoveredArtifact(resolvedArtifactPath, soroqBuildStartedAt); err != nil {
+		if err := guardStaleDiscoveredArtifact(status.ProjectDir, flavor.Name, resolvedArtifactPath, soroqBuildStartedAt, flutterBuildArgs, explicitReleaseArtifactCommand); err != nil {
 			return err
 		}
 	}
@@ -456,6 +463,9 @@ func runReleaseAndroid(args []string) error {
 	}
 	if strings.TrimSpace(snapshot.Metadata.Soroq.RuntimeID) == "" {
 		return fmt.Errorf("artifact %s is missing bundled soroq.runtime_id metadata", snapshot.Artifact.Path)
+	}
+	if err := guardAndroidPatchLoader(snapshot.Artifact.Path); err != nil {
+		return err
 	}
 	// The shipped trust anchor and runtime id must be the ones this project currently defines --
 	// Flutter's asset cache can otherwise carry a stale soroq_metadata.json into the artifact.
@@ -530,6 +540,10 @@ func runReleaseAndroid(args []string) error {
 	// ONLY when SOROQ ran the build. On the --artifact bypass (soroqBuilt == false) soroq did not
 	// resolve a toolchain, so we write no pin — an honest absent pin lets `soroq patch` fall back.
 	if soroqBuilt {
+		// Only a build Soroq ran ties the project's resolved plugins to this artifact.
+		if err := recordAndroidReleasePluginSet(status.ProjectDir, release.ID); err != nil {
+			return err
+		}
 		if err := recordSoroqLockPin(status.ProjectDir, "android", soroqLockPin{
 			ReleaseID:        release.ID,
 			Version:          release.Version,
@@ -644,6 +658,9 @@ signed IPA (opt-in, engine lane only):
 	}
 	configureCLIOutput(*verbose, *quiet, *jsonOut)
 	defer resetCLIOutput()
+	if err := validateNewReleaseID(*projectDir, "ios", *releaseID); err != nil {
+		return err
+	}
 	flutterBuildArgs := fs.Args()
 	if err := guardUnverifiedBuildFlags(flutterBuildArgs, nil); err != nil {
 		return err
@@ -838,6 +855,39 @@ func resolveReleaseVersion(metadata androidrelease.BundledMetadata, override str
 	return "", errors.New("release version could not be inferred from bundled metadata; pass --version explicitly")
 }
 
+// refuseVersionOverrideThePubspecContradicts catches, before the build, the --version that
+// resolveReleaseVersion would refuse after it: the release version is the one Flutter bakes into the
+// artifact, and Flutter takes that from pubspec.yaml. Waiting for the artifact to say so cost a full
+// Gradle build to deliver a message that was knowable from two strings.
+//
+// It refuses only what is certain. When the pubspec cannot be read, states no build number (Flutter
+// then supplies one the pubspec does not show), or the build is told its version on the command line
+// (--build-name / --build-number), the artifact is the only authority and the post-build check decides.
+func refuseVersionOverrideThePubspecContradicts(pubspecPath, override string, flutterBuildArgs []string) error {
+	override = strings.TrimSpace(override)
+	if override == "" {
+		return nil
+	}
+	for _, arg := range flutterBuildArgs {
+		name, _, _ := strings.Cut(arg, "=")
+		if name == "--build-name" || name == "--build-number" {
+			return nil
+		}
+	}
+	pubspecVersion, err := inferFlutterProjectVersion(pubspecPath)
+	if err != nil || pubspecVersion == override || !strings.Contains(pubspecVersion, "+") {
+		return nil
+	}
+	return fmt.Errorf(`--version %q does not match the app version in pubspec.yaml (%q)
+
+A release carries the version built into its artifact, and Flutter takes that from pubspec.yaml, so
+this build would have been refused once it finished. Nothing has been built.
+
+To release %s, bump `+"`version:`"+` in %s to %s and run the command again.
+To release %s, omit --version.`,
+		override, pubspecVersion, override, pubspecPath, override, pubspecVersion)
+}
+
 func bundledReleaseVersion(metadata androidrelease.BundledMetadata) string {
 	if metadata.App.Version != nil && strings.TrimSpace(*metadata.App.Version) != "" {
 		return strings.TrimSpace(*metadata.App.Version)
@@ -1027,7 +1077,8 @@ func releaseMatchesRequest(release domain.Release, req domain.CreateReleaseReque
 }
 
 func defaultReleaseID(appID, version, arch string) string {
-	return slugifyReleaseID(fmt.Sprintf("%s-%s-%s", appID, version, arch))
+	raw := fmt.Sprintf("%s-%s-%s", appID, version, arch)
+	return generatedID(raw, slugifyReleaseID(raw))
 }
 
 func uploadReleaseArtifact(apiBase string, releaseID string, artifactPath string) (domain.ReleaseArtifact, error) {

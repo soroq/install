@@ -89,6 +89,11 @@ type CodePatchBuildOptions struct {
 	SeedBase64        string
 	KeyID             string
 	CodeDeltaStrategy string
+	// Unsigned builds a bundle whose embedded manifest carries no signature. It must be asked for:
+	// an empty SeedBase64 on its own is an error (AND-07), so a seed that failed to load can never
+	// quietly produce an unsigned bundle. `soroq patch android` sets it because the control plane
+	// signs the manifest devices fetch, with the key named at patch registration.
+	Unsigned bool
 }
 
 type CodePatchBundleReport struct {
@@ -327,6 +332,16 @@ func PrepareCodePatchPlan(options CodePatchPlanOptions) (*CodePatchPlan, error) 
 func BuildCodePatchBundle(
 	options CodePatchBuildOptions,
 ) (*CodePatchBundleReport, []byte, error) {
+	seedGiven := strings.TrimSpace(options.SeedBase64) != ""
+	switch {
+	case !seedGiven && !options.Unsigned:
+		return nil, nil, errors.New("android code patch: the manifest signing seed is empty; " +
+			"pass the seed, or ask for an unsigned bundle explicitly (Unsigned) when the control plane signs the manifest")
+	case seedGiven && options.Unsigned:
+		return nil, nil, errors.New("android code patch: a signing seed was given together with Unsigned; choose one")
+	case !seedGiven && strings.TrimSpace(options.KeyID) != "":
+		return nil, nil, errors.New("android code patch: a key id was given without a signing seed")
+	}
 	codePlanPath := filepath.Clean(options.CodePlanPath)
 	plan, err := loadCodePatchPlan(codePlanPath)
 	if err != nil {

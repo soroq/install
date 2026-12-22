@@ -122,6 +122,7 @@ func runFlutterVersions(args []string) error {
 	fs := flag.NewFlagSet("flutter versions", flag.ContinueOnError)
 	api := fs.String("api", defaultAPIBase(), "control plane base url")
 	asJSON := fs.Bool("json", false, "machine-readable output")
+	registerCatalogRollbackFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -193,6 +194,7 @@ func runFlutterUse(args []string) error {
 	api := fs.String("api", defaultAPIBase(), "control plane base url")
 	projectDir := fs.String("project-dir", ".", "project directory")
 	asJSON := fs.Bool("json", false, "machine-readable output")
+	registerCatalogRollbackFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

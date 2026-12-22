@@ -43,7 +43,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"soroq/backend/internal/depgraph"
 	"strings"
@@ -69,12 +68,7 @@ var runFlutterPubGetIn = func(dir string) error {
 		return fmt.Errorf("cannot resolve dependencies: no Soroq frontend Flutter is available, and "+
 			"falling back to a Flutter on PATH would resolve against a different Dart SDK: %w", err)
 	}
-	cmd := exec.Command(flutterBin, "pub", "get")
-	cmd.Dir = dir
-	// The workspace resolve is plumbing, not something the developer asked to see; only its failure is.
-	cmd.Stdout = os.Stderr
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	return runFlutterPub(flutterBin, dir, os.Stderr, "get")
 }
 
 // prepareSoroqBuildResolution makes the Soroq-only packages resolvable for a build of projectDir,

@@ -75,13 +75,15 @@ func ensureManifestTrust(projectDir string) (publicKeyHex string, err error) {
 // as the iOS pin while publish signs with .soroq/manifest_signing_key.seed makes every device reject
 // the otherwise-valid signature before it downloads bytecode.
 func ensureProjectManifestSigningKey(projectDir string) (publicKeyHex string, err error) {
-	seedPath := filepath.Join(projectDir, filepath.FromSlash(manifestSigningSeedRelPath))
-	publicKeyBase64, err := loadOrGenerateManifestSeed(seedPath)
+	publicKeyBase64, created, err := resolveProjectManifestSeed(projectDir)
 	if err != nil {
 		return "", err
 	}
 	if err := ensureGitignoreLine(projectDir, ".soroq/"); err != nil {
 		return "", err
+	}
+	if created {
+		announceNewManifestSeed(projectDir)
 	}
 	publicKey, err := base64.RawURLEncoding.DecodeString(publicKeyBase64)
 	if err != nil {
@@ -150,11 +152,12 @@ func validateExistingManifestTrust(trust *androidrelease.ManifestTrust) (string,
 // scaffoldManifestTrust is the ABSENT branch: it materializes an app-owned Ed25519 manifest signing
 // key (reusing an existing seed file if one is present, so a lost yaml block cannot orphan/destroy a
 // private key), persists the seed 0600, gitignores `.soroq/`, and injects a manifest_trust block into
-// soroq.yaml. Only the PUBLIC key is written to soroq.yaml; the private seed is never printed.
+// soroq.yaml. Only the PUBLIC key is written to soroq.yaml; the private seed is never printed. A
+// project with a registered release baseline and no seed is refused (manifest_seed_custody.go).
 func scaffoldManifestTrust(projectDir, soroqPath string, configBytes []byte) (string, error) {
 	seedPath := filepath.Join(projectDir, filepath.FromSlash(manifestSigningSeedRelPath))
 
-	publicKeyBase64, err := loadOrGenerateManifestSeed(seedPath)
+	publicKeyBase64, created, err := resolveProjectManifestSeed(projectDir)
 	if err != nil {
 		return "", err
 	}
@@ -182,27 +185,19 @@ func scaffoldManifestTrust(projectDir, soroqPath string, configBytes []byte) (st
 	fmt.Fprintf(os.Stderr, "soroq: scaffolded a manifest_trust block in %s\n", soroqPath)
 	fmt.Fprintf(os.Stderr, "  manifest signing public key (hex): %s\n", publicKeyHex)
 	fmt.Fprintln(os.Stderr, "    (optionally pin this as pinnedEnginePublicKeyHex in lib/main.dart for a single iOS engine-lane key)")
-	fmt.Fprintf(os.Stderr, "  private signing seed written to %s (mode 0600, gitignored via .soroq/)\n", seedPath)
+	fmt.Fprintf(os.Stderr, "  private signing seed at %s (mode 0600, gitignored via .soroq/)\n", seedPath)
 	fmt.Fprintln(os.Stderr, "  the private seed is NEVER committed and is not written to soroq.yaml.")
+	if created {
+		announceNewManifestSeed(projectDir)
+	}
 	return publicKeyHex, nil
 }
 
-// loadOrGenerateManifestSeed returns the base64url public key for the manifest signing seed at
-// seedPath. If the seed file already exists it is reused (making scaffolding idempotent even if the
-// soroq.yaml block was removed); otherwise a fresh Ed25519 keypair is generated and its seed persisted
-// with mode 0600. The seed value is never returned to callers so it cannot leak via logs.
-func loadOrGenerateManifestSeed(seedPath string) (publicKeyBase64 string, err error) {
-	if existing, rerr := os.ReadFile(seedPath); rerr == nil {
-		seedBase64 := strings.TrimSpace(string(existing))
-		signer, serr := signing.NewManifestSignerFromSeedBase64(seedBase64, "")
-		if serr != nil {
-			return "", fmt.Errorf("existing manifest signing seed at %s is invalid (%w); delete it to regenerate", seedPath, serr)
-		}
-		return signer.PublicKeyBase64(), nil
-	} else if !errors.Is(rerr, os.ErrNotExist) {
-		return "", rerr
-	}
-
+// generateManifestSeed creates a fresh Ed25519 keypair, persists its seed at seedPath with mode 0600
+// and returns the base64url public key. Whether a seed MAY be created is resolveProjectManifestSeed's
+// decision; nothing else calls this. The seed value is never returned to callers so it cannot leak via
+// logs.
+func generateManifestSeed(seedPath string) (publicKeyBase64 string, err error) {
 	seedBase64, publicKeyBase64, _, gerr := signing.GenerateManifestKeyPair()
 	if gerr != nil {
 		return "", gerr
@@ -292,26 +287,28 @@ func ensureGitignoreLine(projectDir, line string) error {
 	return os.WriteFile(gitignorePath, []byte(out.String()), 0o644)
 }
 
-// ensureProjectSigningKey materialises the project's own Ed25519 signing seed when absent and adds its
-// PUBLIC key to soroq.yaml's manifest_trust list. The seed is written 0600 and never printed; only the
-// public half reaches soroq.yaml. An existing seed is reused and soroq.yaml is left untouched, so a
-// re-run cannot orphan a key that already signed shipped patches.
+// ensureProjectSigningKey materialises the project's own Ed25519 signing seed when the project has
+// never had one and adds its PUBLIC key to soroq.yaml's manifest_trust list. The seed is written 0600
+// and never printed; only the public half reaches soroq.yaml. An existing seed is reused and soroq.yaml
+// is left untouched, so a re-run cannot orphan a key that already signed shipped patches. A project
+// that already pins a project key but has no seed (a fresh clone, a CI runner) is refused rather than
+// given a second key: see manifest_seed_custody.go.
 //
 // Called from `soroq init` rather than from ensureManifestTrust, which must never modify soroq.yaml —
 // its whole contract is to validate what is already there.
 func ensureProjectSigningKey(projectDir string) error {
 	soroqPath := filepath.Join(projectDir, "soroq.yaml")
-	seedPath := filepath.Join(projectDir, filepath.FromSlash(manifestSigningSeedRelPath))
-	if fileExists(seedPath) {
-		return nil
-	}
-	publicKeyBase64, err := loadOrGenerateManifestSeed(seedPath)
+	publicKeyBase64, created, err := resolveProjectManifestSeed(projectDir)
 	if err != nil {
 		return err
+	}
+	if !created {
+		return nil
 	}
 	if err := ensureGitignoreLine(projectDir, ".soroq/"); err != nil {
 		return err
 	}
+	announceNewManifestSeed(projectDir)
 	configBytes, err := os.ReadFile(soroqPath)
 	if err != nil {
 		return err
