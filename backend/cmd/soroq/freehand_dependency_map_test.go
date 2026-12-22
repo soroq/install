@@ -111,7 +111,7 @@ func TestDependencyClosure_IsTransitive(t *testing.T) {
 		"inline\t1\tp::D::d\tp::C::c",
 		"inline\t1\tp::X::x\tp::Y::y", // unrelated
 	)
-	added, refusals := freehandDependencyClosure(edges, []string{"p::A::a"})
+	added, refusals, _ := freehandDependencyClosure(edges, []string{"p::A::a"}, nil, nil)
 	if len(refusals) != 0 {
 		t.Fatal(refusals)
 	}
@@ -122,12 +122,12 @@ func TestDependencyClosure_IsTransitive(t *testing.T) {
 		t.Fatalf("the edge that pulled C in is not recorded: %+v", added[1])
 	}
 	// A caller that is itself changed is not "added".
-	added, _ = freehandDependencyClosure(edges, []string{"p::A::a", "p::C::c"})
+	added, _, _ = freehandDependencyClosure(edges, []string{"p::A::a", "p::C::c"}, nil, nil)
 	if got := callerIDs(added); !reflect.DeepEqual(got, []string{"p::B::b", "p::D::d"}) {
 		t.Fatalf("closure with C changed = %v", got)
 	}
 	// Nothing absorbed the changed code: nothing added.
-	if added, r := freehandDependencyClosure(edges, []string{"p::D::d"}); len(added) != 0 || len(r) != 0 {
+	if added, r, _ := freehandDependencyClosure(edges, []string{"p::D::d"}, nil, nil); len(added) != 0 || len(r) != 0 {
 		t.Fatalf("a changed leaf must add nothing: %v %v", added, r)
 	}
 }
@@ -139,7 +139,7 @@ func TestDependencyClosure_TerminatesOnCycles(t *testing.T) {
 		"inline\t1\tp::C::c\tp::B::b",
 		"inline\t1\tp::B::b\tp::C::c",
 	)
-	added, refusals := freehandDependencyClosure(edges, []string{"p::A::a"})
+	added, refusals, _ := freehandDependencyClosure(edges, []string{"p::A::a"}, nil, nil)
 	if len(refusals) != 0 {
 		t.Fatal(refusals)
 	}
@@ -158,13 +158,61 @@ func TestDependencyClosure_NonPatchableCallerRefuses(t *testing.T) {
 		"inline\t0\tpackage:flutter/src/x.dart::W::build\tp::B::b",
 		"result\t0\tp::::_helper@123\tp::A::a",
 	)
-	_, refusals := freehandDependencyClosure(edges, []string{"p::A::a"})
-	want := []string{
-		"p::A::a's result was folded into p::::_helper@123, which OTA cannot replace; ship a store release",
-		"p::B::b was inlined into package:flutter/src/x.dart::W::build, which OTA cannot replace; ship a store release (reached from the changed p::A::a)",
+	_, refusals, _ := freehandDependencyClosure(edges, []string{"p::A::a"}, nil, nil)
+	want := []freehandDependencyRefusal{
+		{Why: "result", Caller: "p::::_helper@123", Callee: "p::A::a", Origin: "p::A::a"},
+		{Why: "inline", Caller: "package:flutter/src/x.dart::W::build", Callee: "p::B::b", Origin: "p::A::a"},
 	}
 	if !reflect.DeepEqual(refusals, want) {
-		t.Fatalf("refusals:\n%s\nwant\n%s", strings.Join(refusals, "\n"), strings.Join(want, "\n"))
+		t.Fatalf("refusals:\n%+v\nwant\n%+v", refusals, want)
+	}
+	// The message says WHY the caller is not replaceable (the analyzer's exclusion reason) and never
+	// tells the developer that a store release is the only way out.
+	got := []string{
+		refusals[0].message("private-name-mangling-pending-engine-scrub"),
+		refusals[1].message(""),
+		refusals[1].message("some-new-reason"),
+	}
+	wantMsgs := []string{
+		"p::A::a's result was folded into p::::_helper@123, which a patch cannot replace: it is a library-private member, and this base's engine cannot redirect private members",
+		"p::B::b was inlined into package:flutter/src/x.dart::W::build, which a patch cannot replace: it is not app code this base made patchable (reached from the changed p::A::a)",
+		"p::B::b was inlined into package:flutter/src/x.dart::W::build, which a patch cannot replace: the analyzer excluded it from this base's patchable set (some-new-reason) (reached from the changed p::A::a)",
+	}
+	if !reflect.DeepEqual(got, wantMsgs) {
+		t.Fatalf("messages:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantMsgs, "\n"))
+	}
+}
+
+// A non-patchable absorber inside a class the module replaces whole needs no replacement of its own: every
+// construction site builds the module's class. Anything else non-patchable still refuses, a patchable
+// member of the same class is still added, and without the replaced set the old refusal stands.
+func TestDependencyClosure_ReplacedClassAnswersForItsPrivateMembers(t *testing.T) {
+	edges := depEdges(t,
+		"inline\t0\tp::_PageState::_timeOnMain@19309084\tp::::runChunk",
+		"result\t0\tp::_PageState::_run@19309084\tp::Result::toJson",
+		"inline\t1\tp::_PageState::build\tp::::runChunk",
+		"result\t0\tp::::_worker@19309084\tp::::runChunk",
+	)
+	changed := []string{"p::::runChunk", "p::Result::toJson"}
+	added, refusals, inReplaced := freehandDependencyClosure(edges, changed, map[string]bool{"p::_PageState": true}, nil)
+	if got := callerIDs(added); !reflect.DeepEqual(got, []string{"p::_PageState::build"}) {
+		t.Fatalf("added = %v", got)
+	}
+	if want := []string{"p::_PageState::_run@19309084", "p::_PageState::_timeOnMain@19309084"}; !reflect.DeepEqual(inReplaced, want) {
+		t.Fatalf("members answered by the replaced class = %v, want %v", inReplaced, want)
+	}
+	wantRefused := []freehandDependencyRefusal{{Why: "result", Caller: "p::::_worker@19309084", Callee: "p::::runChunk", Origin: "p::::runChunk"}}
+	if !reflect.DeepEqual(refusals, wantRefused) {
+		t.Fatalf("a private top-level absorber is in no class and must still refuse: %+v", refusals)
+	}
+	_, refusals, inReplaced = freehandDependencyClosure(edges, changed, nil, nil)
+	if len(refusals) != 3 || len(inReplaced) != 0 {
+		t.Fatalf("without a replaced class every non-patchable absorber refuses: %+v %v", refusals, inReplaced)
+	}
+	// A class of the same NAME in another library is not the replaced one.
+	_, refusals, _ = freehandDependencyClosure(edges, changed, map[string]bool{"q::_PageState": true}, nil)
+	if len(refusals) != 3 {
+		t.Fatalf("the replaced set is keyed by library and class: %+v", refusals)
 	}
 }
 
@@ -490,6 +538,96 @@ func TestDependencyExpansion_CallersFaceTheCapabilityGate(t *testing.T) {
 	}
 }
 
+// A non-patchable absorber inside a class the diff replaces whole is delivered by the replacement class --
+// but only on a base that activates patches before main(); on any other, objects created before activation
+// keep running the base's copy, so the refusal stands and says why the caller cannot be replaced.
+func TestDependencyExpansion_ReplacedClassAnswersOnlyWhenTheBaseActivatesBeforeMain(t *testing.T) {
+	relDir, base := r8Base(t, "inline\t0\t"+depMapTestLib+"::_S::_m@7\t"+depMapTestLib+"::A::f")
+	diffPath, rep, before := writeDiff(t)
+	rep.ReplacedClasses = []string{depMapTestLib + "::_S"}
+	var calls kernelCalls
+	base.ColdStartOrdering = ""
+	_, err := expandFreehandChangedSetOverDependencyMap(base, relDir, rep, diffPath, fakeKernels(&calls, "int", "int"))
+	if err == nil || !strings.Contains(err.Error(), "::A::f was inlined into "+depMapTestLib+"::_S::_m@7, which a patch cannot replace") {
+		t.Fatalf("on a base that activates after the first frame the absorber must still refuse: %v", err)
+	}
+	if strings.Contains(err.Error(), "OTA cannot replace") || !strings.Contains(err.Error(), "or deliver this change with a store release") {
+		t.Fatalf("the refusal must offer the store release as one way out, not the only one: %v", err)
+	}
+	base.ColdStartOrdering = freehandOrderingActivateBeforeMain
+	added, err := expandFreehandChangedSetOverDependencyMap(base, relDir, rep, diffPath, fakeKernels(&calls, "int", "int"))
+	if err != nil || len(added) != 0 {
+		t.Fatalf("the replaced class delivers its absorbing member; nothing is added or refused: %v %v", added, err)
+	}
+	// Not in the replaced set: refused again.
+	rep.ReplacedClasses = nil
+	if _, err := expandFreehandChangedSetOverDependencyMap(base, relDir, rep, diffPath, fakeKernels(&calls, "int", "int")); err == nil {
+		t.Fatal("an absorber whose class is not replaced must refuse")
+	}
+	if after, _ := os.ReadFile(diffPath); !bytes.Equal(before, after) {
+		t.Fatal("nothing was added, so the diff must be untouched")
+	}
+}
+
+// Part 6, option 1: a private absorber the analyzer's diff lists as delivered (the module carries it and
+// every referrer is patched) no longer refuses -- only that caller, only by its own library's identity, and
+// an absorber the diff does not list still does.
+func TestDependencyClosure_DeliveredAbsorberNoLongerRefuses(t *testing.T) {
+	edges := depEdges(t,
+		"result\t0\tp::::_worker@19309084\tp::::runChunk",
+		"inline\t0\tp::::_other@19309084\tp::::runChunk",
+		"inline\t0\tpackage:flutter/src/widgets/framework.dart::State::build\tp::::runChunk",
+	)
+	changed := []string{"p::::runChunk"}
+	_, refusals, answered := freehandDependencyClosure(edges, changed, nil, map[string]bool{"p::::_worker": true})
+	if !reflect.DeepEqual(answered, []string{"p::::_worker@19309084"}) {
+		t.Fatalf("delivered absorbers = %v", answered)
+	}
+	if len(refusals) != 2 || refusals[0].Caller != "p::::_other@19309084" || refusals[1].Caller != "package:flutter/src/widgets/framework.dart::State::build" {
+		t.Fatalf("every absorber the diff does not deliver must still refuse: %+v", refusals)
+	}
+	// The same member name in another library is another function.
+	if _, refusals, _ = freehandDependencyClosure(edges, changed, nil, map[string]bool{"q::::_worker": true}); len(refusals) != 3 {
+		t.Fatalf("a delivery is keyed by library: %+v", refusals)
+	}
+}
+
+// The delivery is honoured only on a base that activates patches before main() (a closure of the base's
+// copy taken earlier would keep running it), and a diff that tried and failed says so in the refusal.
+func TestDependencyExpansion_DeliveredAbsorberNeedsActivateBeforeMain(t *testing.T) {
+	relDir, base := r8Base(t, "result\t0\t"+depMapTestLib+"::::_worker@7\t"+depMapTestLib+"::A::f")
+	diffPath, rep, before := writeDiff(t)
+	rep.DependencyMapAbsorbersDelivered = []FreehandAbsorberDelivered{{Caller: depMapTestLib + "::::_worker", How: "referrers"}}
+	var calls kernelCalls
+	base.ColdStartOrdering = ""
+	if got := freehandDependencyMapForDiff(base, relDir); got != "" {
+		t.Fatalf("the diff must not be given the map on a base that activates after the first frame: %q", got)
+	}
+	if _, err := expandFreehandChangedSetOverDependencyMap(base, relDir, rep, diffPath, fakeKernels(&calls, "int", "int")); err == nil ||
+		!strings.Contains(err.Error(), "::A::f's result was folded into "+depMapTestLib+"::::_worker@7, which a patch cannot replace") {
+		t.Fatalf("on a base that activates after the first frame the absorber must still refuse: %v", err)
+	}
+	base.ColdStartOrdering = freehandOrderingActivateBeforeMain
+	if got, want := freehandDependencyMapForDiff(base, relDir), filepath.Join(relDir, freehandDependencyMapFile); got != want {
+		t.Fatalf("map for the diff = %q, want %q", got, want)
+	}
+	added, err := expandFreehandChangedSetOverDependencyMap(base, relDir, rep, diffPath, fakeKernels(&calls, "int", "int"))
+	if err != nil || len(added) != 0 {
+		t.Fatalf("a delivered absorber is neither added nor refused: %v %v", added, err)
+	}
+	if after, _ := os.ReadFile(diffPath); !bytes.Equal(before, after) {
+		t.Fatal("nothing was added, so the diff must be untouched")
+	}
+	// The analyzer tried and could not: the refusal stands and carries its reason.
+	rep.DependencyMapAbsorbersDelivered = nil
+	rep.DependencyMapAbsorbersUndeliverable = "changed-declaration-not-patchable (1); reasons: referrer-not-patchable:external"
+	_, err = expandFreehandChangedSetOverDependencyMap(base, relDir, rep, diffPath, fakeKernels(&calls, "int", "int"))
+	if err == nil || !strings.Contains(err.Error(), "which a patch cannot replace") ||
+		!strings.Contains(err.Error(), "was tried and is not possible: changed-declaration-not-patchable (1); reasons: referrer-not-patchable:external") {
+		t.Fatalf("an undeliverable absorber must refuse and say why: %v", err)
+	}
+}
+
 func TestDependencyExpansion_NonPatchableAbsorberRefusesThePatch(t *testing.T) {
 	relDir, base := r8Base(t,
 		"inline\t1\t"+depMapTestLib+"::B::g\t"+depMapTestLib+"::A::f",
@@ -501,7 +639,7 @@ func TestDependencyExpansion_NonPatchableAbsorberRefusesThePatch(t *testing.T) {
 	if err == nil {
 		t.Fatal("a change absorbed by non-patchable code must be refused")
 	}
-	want := depMapTestLib + "::B::g was inlined into package:flutter/src/widgets/framework.dart::State::build, which OTA cannot replace; ship a store release (reached from the changed " + depMapTestLib + "::A::f)"
+	want := depMapTestLib + "::B::g was inlined into package:flutter/src/widgets/framework.dart::State::build, which a patch cannot replace: it is not app code this base made patchable (reached from the changed " + depMapTestLib + "::A::f)"
 	if !strings.Contains(err.Error(), want) {
 		t.Fatalf("refusal must name the changed function and the absorbing code:\n%v", err)
 	}
@@ -642,8 +780,19 @@ func TestDependencyMapRelease_EngineDeclaration(t *testing.T) {
 	if ok, err := engineBundleDeclaresDependencyMap(write(`{"soroq_freehand_redirect_capabilities":{"honoured_kinds":["method"],"identity_capabilities":["soroq_dependency_map_v1"]}}`)); !ok || err != nil {
 		t.Fatalf("R8 declaration: %v %v", ok, err)
 	}
-	if _, err := engineBundleDeclaresDependencyMap(write(`{"soroq_freehand_redirect_capabilities":{"honoured_kinds":["method"],"identity_capabilities":["soroq_dependency_map_v2"]}}`)); err == nil {
+	if _, err := engineBundleDeclaresDependencyMap(write(`{"soroq_freehand_redirect_capabilities":{"honoured_kinds":["method"],"identity_capabilities":["soroq_dependency_map_v9"]}}`)); err == nil {
 		t.Fatal("an unknown capability is a malformed declaration")
+	}
+	// v2 (the `.count` sidecar) is declared BESIDE v1; on its own it does not turn the map on.
+	both := write(`{"soroq_freehand_redirect_capabilities":{"honoured_kinds":["method"],"identity_capabilities":["soroq_dependency_map_v1","soroq_dependency_map_v2"]}}`)
+	if ok, err := engineBundleDeclaresDependencyMap(both); !ok || err != nil {
+		t.Fatalf("v1+v2 declaration: %v %v", ok, err)
+	}
+	if ok, err := engineBundleDeclaresIdentityCapability(both, freehandDependencyMapV2Capability); !ok || err != nil {
+		t.Fatalf("v1+v2 declaration must report the count sidecar: %v %v", ok, err)
+	}
+	if ok, err := engineBundleDeclaresDependencyMap(write(`{"soroq_freehand_redirect_capabilities":{"honoured_kinds":["method"],"identity_capabilities":["soroq_dependency_map_v2"]}}`)); ok || err != nil {
+		t.Fatalf("v2 alone is not the map capability: %v %v", ok, err)
 	}
 }
 
@@ -694,42 +843,42 @@ func TestDependencyMapRelease_Collect(t *testing.T) {
 	start := time.Now()
 
 	// Missing file, no evidence: fail closed.
-	if _, err := collectFreehandDependencyMap(proj, p, start); err == nil {
+	if _, err := collectFreehandDependencyMap(proj, p, start, false); err == nil {
 		t.Fatal("no map and no evidence the flag reached gen_snapshot must fail the release")
 	}
 	// The log HEADER (the flutter command line) is not evidence that gen_snapshot received the flag.
 	writeBuildLog(t, proj, "$ flutter build ios --extra-gen-snapshot-options="+freehandDependencyMapFlag+"="+p+"\n\nRunning Xcode build...\n")
-	if _, err := collectFreehandDependencyMap(proj, p, start); err == nil {
+	if _, err := collectFreehandDependencyMap(proj, p, start, false); err == nil {
 		t.Fatal("Flutter's own argv is not evidence that gen_snapshot ran with the flag")
 	}
 	// A longer path sharing the prefix is not the flag either.
 	writeBuildLog(t, proj, "[ +3 ms] executing: /x/gen_snapshot_arm64 --deterministic "+freehandDependencyMapFlag+"="+p+".old --snapshot_kind=app-aot-assembly\n")
-	if _, err := collectFreehandDependencyMap(proj, p, start); err == nil {
+	if _, err := collectFreehandDependencyMap(proj, p, start, false); err == nil {
 		t.Fatal("a different path must not count as evidence")
 	}
 	// A gen_snapshot command line carrying the exact flag: an empty map.
 	time.Sleep(10 * time.Millisecond)
 	writeBuildLog(t, proj, "[ +3 ms] executing: /x/gen_snapshot_arm64 --deterministic "+freehandDependencyMapFlag+"="+p+" --snapshot_kind=app-aot-assembly\n")
-	got, err := collectFreehandDependencyMap(proj, p, start)
+	got, err := collectFreehandDependencyMap(proj, p, start, false)
 	if err != nil || got.Edges != 0 || len(got.Canonical) != 0 {
 		t.Fatalf("evidence of the flag with no file must be an empty map: %+v %v", got, err)
 	}
 
 	// A written map is parsed strictly and canonicalized.
 	os.WriteFile(p, []byte("result\t1\tp::B::b\tp::A::a\ninline\t1\tp::B::b\tp::A::a\ninline\t1\tp::B::b\tp::A::a\n"), 0o600)
-	got, err = collectFreehandDependencyMap(proj, p, start)
+	got, err = collectFreehandDependencyMap(proj, p, start, false)
 	if err != nil || got.Edges != 2 || string(got.Canonical) != "inline\t1\tp::B::b\tp::A::a\nresult\t1\tp::B::b\tp::A::a\n" {
 		t.Fatalf("%+v %v", got, err)
 	}
 	os.WriteFile(p, []byte("inline\t1\tp::B::b\n"), 0o600)
-	if _, err := collectFreehandDependencyMap(proj, p, start); err == nil {
+	if _, err := collectFreehandDependencyMap(proj, p, start, false); err == nil {
 		t.Fatal("a malformed map must fail the release")
 	}
 	// A map older than the build is stale.
 	os.WriteFile(p, []byte("inline\t1\tp::B::b\tp::A::a\n"), 0o600)
 	old := start.Add(-time.Hour)
 	os.Chtimes(p, old, old)
-	if _, err := collectFreehandDependencyMap(proj, p, start); err == nil {
+	if _, err := collectFreehandDependencyMap(proj, p, start, false); err == nil {
 		t.Fatal("a map predating the build must not be adopted")
 	}
 }
@@ -775,5 +924,90 @@ func TestDependencyMapRelease_FlagReachesTheBuildOnlyWhenDeclared(t *testing.T) 
 		if _, _, _, err := withFreehandDependencyMap(proj, tc, append(in, "--extra-gen-snapshot-options=--soroq_dependency_map=/tmp/x")); err == nil {
 			t.Fatalf("%s: a developer-supplied --soroq_dependency_map must be refused", tc)
 		}
+	}
+}
+
+// soroq_dependency_map_v2: the engine states, in a sidecar beside the map, how many lines it wrote. The map
+// format itself is unchanged (a `#` line is still malformed); the count is required, must be well formed,
+// fresh and equal to the lines read. A v1 engine has no sidecar and is collected exactly as before.
+func TestDependencyMapRelease_V2CountSidecar(t *testing.T) {
+	proj := t.TempDir()
+	p, err := prepareFreehandDependencyMap(proj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	count := p + freehandDependencyMapCountSuffix
+	three := "result\t1\tp::B::b\tp::A::a\ninline\t1\tp::B::b\tp::A::a\ninline\t1\tp::B::b\tp::A::a\n"
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(p, three)
+	// v1: no sidecar, collected as before -- and a stray sidecar is not consulted.
+	if got, err := collectFreehandDependencyMap(proj, p, start, false); err != nil || got.Edges != 2 {
+		t.Fatalf("a v1 engine's map needs no count: %+v %v", got, err)
+	}
+	// v2: the sidecar is REQUIRED.
+	if _, err := collectFreehandDependencyMap(proj, p, start, true); err == nil || !strings.Contains(err.Error(), "wrote no line count") {
+		t.Fatalf("a v2 engine's map without its count must fail the release: %v", err)
+	}
+	// The count is of data LINES as written (duplicates included), not of deduplicated edges.
+	write(count, "3\n")
+	got, err := collectFreehandDependencyMap(proj, p, start, true)
+	if err != nil || got.Edges != 2 || string(got.Canonical) != "inline\t1\tp::B::b\tp::A::a\nresult\t1\tp::B::b\tp::A::a\n" {
+		t.Fatalf("a matching count must collect the map: %+v %v", got, err)
+	}
+	// A truncated map is a well-formed shorter map; only the count catches it.
+	write(p, "result\t1\tp::B::b\tp::A::a\ninline\t1\tp::B::b\tp::A::a\n")
+	if _, err := collectFreehandDependencyMap(proj, p, start, true); err == nil || !strings.Contains(err.Error(), "has 2 line(s) but gen_snapshot says it wrote 3") {
+		t.Fatalf("a count mismatch must fail the release: %v", err)
+	}
+	write(p, three)
+	for name, bad := range map[string]string{"no newline": "3", "not a number": "three\n", "signed": "+3\n", "spaces": " 3\n",
+		"two lines": "3\n3\n", "empty": "", "bare newline": "\n"} {
+		write(count, bad)
+		if _, err := collectFreehandDependencyMap(proj, p, start, true); err == nil || !strings.Contains(err.Error(), "malformed") {
+			t.Fatalf("count %q (%s) must be refused: %v", bad, name, err)
+		}
+	}
+	// A count older than the build belongs to another build.
+	write(count, "3\n")
+	old := start.Add(-time.Hour)
+	os.Chtimes(count, old, old)
+	if _, err := collectFreehandDependencyMap(proj, p, start, true); err == nil || !strings.Contains(err.Error(), "predates this build") {
+		t.Fatalf("a stale count must not be adopted: %v", err)
+	}
+	// The map format did not change: a comment line is still malformed, with or without a count.
+	write(count, "4\n")
+	write(p, three+"# written=3\n")
+	for _, counted := range []bool{false, true} {
+		if _, err := collectFreehandDependencyMap(proj, p, start, counted); err == nil || !strings.Contains(err.Error(), "malformed") {
+			t.Fatalf("a '#' line must stay malformed (counted=%v): %v", counted, err)
+		}
+	}
+	// No map file: an empty map only when the engine says it wrote nothing (and the build log shows the flag).
+	os.Remove(p)
+	writeBuildLog(t, proj, "[ +3 ms] executing: /x/gen_snapshot_arm64 --deterministic "+freehandDependencyMapFlag+"="+p+" --snapshot_kind=app-aot-assembly\n")
+	write(count, "2\n")
+	if _, err := collectFreehandDependencyMap(proj, p, start, true); err == nil || !strings.Contains(err.Error(), "there is no map") {
+		t.Fatalf("a count of 2 with no map must fail the release: %v", err)
+	}
+	write(count, "0\n")
+	if got, err := collectFreehandDependencyMap(proj, p, start, true); err != nil || got.Edges != 0 {
+		t.Fatalf("a count of 0 with no map is an empty map: %+v %v", got, err)
+	}
+	// Staging the next build removes the previous build's count along with its map.
+	write(p, three)
+	if _, err := prepareFreehandDependencyMap(proj); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(count); !os.IsNotExist(err) {
+		t.Fatalf("a stale count must be removed when the next build is staged: %v", err)
+	}
+	if !freehandKnownIdentityCapabilities[freehandDependencyMapV2Capability] {
+		t.Fatal("soroq_dependency_map_v2 must be a known capability, or a toolchain declaring it is refused")
 	}
 }

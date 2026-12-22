@@ -41,6 +41,7 @@ func runSetup(args []string) error {
 	// revision, which v1 cannot express at all.
 	catalogV2 := fs.Bool("catalog-v2", false, "resolve through the signed soroq.catalog.v2 version matrix (opt-in; requires --flutter-revision)")
 	flutterRevision := fs.String("flutter-revision", "", "exact 40-hex Flutter revision to resolve with --catalog-v2")
+	registerCatalogRollbackFlag(fs)
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stdout, `usage: soroq setup <platform> [--force]
        soroq setup --platforms android,ios [--force]

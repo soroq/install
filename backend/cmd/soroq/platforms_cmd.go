@@ -44,6 +44,11 @@ func parsePlatforms(args []string) (platforms []string, rest []string, err error
 	found := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if a == "--" {
+			// Everything from here on is addressed to Flutter, including anything spelled --platforms.
+			rest = append(rest, args[i:]...)
+			break
+		}
 		switch {
 		case strings.HasPrefix(a, "--platforms="):
 			raw, found = strings.TrimPrefix(a, "--platforms="), true
@@ -136,7 +141,8 @@ func validateCombinedPlatformFlags(verb string, platforms []string, args []strin
 // applyPlatformScopedOverrides rewrites `--release-id-ios v` into `--release-id v` for THIS platform and
 // strips every other platform's overrides, so a lane only ever sees flags meant for it.
 func applyPlatformScopedOverrides(platform string, args []string) []string {
-	out := append([]string(nil), args...)
+	cut := flutterPassthroughStart(args)
+	out := append([]string(nil), args[:cut]...)
 	for _, flag := range platformScopedFlags {
 		for _, p := range sortedKnownPlatforms() {
 			scoped := platformScopedOverride(flag, p)
@@ -150,7 +156,30 @@ func applyPlatformScopedOverrides(platform string, args []string) []string {
 			out = append(out, "--"+flag, value)
 		}
 	}
-	return out
+	return append(out, args[cut:]...)
+}
+
+// flutterPassthroughStart is the index of the first `--` in args, or len(args) when there is none.
+// Arguments before it are Soroq's; `--` and everything after it are handed to Flutter verbatim.
+func flutterPassthroughStart(args []string) int {
+	for i, a := range args {
+		if a == "--" {
+			return i
+		}
+	}
+	return len(args)
+}
+
+// appendLaneFlags adds Soroq flags to args BEFORE the Flutter passthrough. Appending at the end is
+// wrong as soon as the developer passes `-- <flutter flags>`: a derived `--toolchain`, `--release-id`
+// or `--api` placed after the `--` becomes a Flutter argument, so the lane reports the flag as missing
+// (v0.16.0: `soroq release --platforms=ios -- --dart-define=A=b` answered "requires --toolchain").
+func appendLaneFlags(args []string, flags ...string) []string {
+	cut := flutterPassthroughStart(args)
+	out := make([]string, 0, len(args)+len(flags))
+	out = append(out, args[:cut]...)
+	out = append(out, flags...)
+	return append(out, args[cut:]...)
 }
 
 func sortedKnownPlatforms() []string {
@@ -248,8 +277,7 @@ func runPerPlatform(verb string, platforms []string, fn func(platform string) er
 // releasePlatform runs the release lane for one platform. iOS selects the hard-OTA (engine/freehand)
 // lane, which is what choosing iOS means -- the developer never types --engine.
 func releasePlatform(platform string, rest []string) error {
-	rest = applyPlatformScopedOverrides(platform, rest)
-	rest, err := withDerivedFlags(platform, releaseProjectDir(rest), rest)
+	rest, err := releaseLaneArgs(platform, rest)
 	if err != nil {
 		return err
 	}
@@ -265,22 +293,17 @@ func releasePlatform(platform string, rest []string) error {
 	return fmt.Errorf("unsupported platform %q", platform)
 }
 
+// releaseLaneArgs turns the arguments of `soroq release --platforms=…` into one platform's lane
+// arguments: that platform's scoped overrides applied, the derived flags added, and the Flutter
+// passthrough left last and untouched.
+func releaseLaneArgs(platform string, rest []string) ([]string, error) {
+	rest = applyPlatformScopedOverrides(platform, rest)
+	return withDerivedFlags(platform, releaseProjectDir(rest), rest)
+}
+
 // patchPlatform runs the patch lane for one platform, with the same iOS routing rule.
 func patchPlatform(platform string, rest []string) error {
-	rest = applyPlatformScopedOverrides(platform, rest)
-	// An iOS patch is built with the toolchain that built its BASE, read from the base's own baseline:
-	// the active frontend may be a newer engine (Campus 1.0.43 is an R9 base on a machine whose active
-	// toolchain is R10, and that pairing fails inside the kernel compiler).
-	if platform == "ios" && !hasFlag(rest, "toolchain") {
-		if tc, ok := deriveIOSPatchToolchainFromBase(releaseProjectDir(rest)); ok {
-			rest = append(rest, "--toolchain", tc)
-			// ... and with a frontend that declares that toolchain: the active one may be newer.
-			if bin, ok := installedFrontendDeclaring(tc); ok {
-				iosPatchBaseFrontend = soroqFrontendChoice{Bin: bin, Provenance: "the frontend that declares " + tc + ", the base's toolchain"}
-			}
-		}
-	}
-	rest, err := withDerivedFlags(platform, releaseProjectDir(rest), rest)
+	rest, err := patchLaneArgs(platform, rest)
 	if err != nil {
 		return err
 	}
@@ -291,6 +314,24 @@ func patchPlatform(platform string, rest []string) error {
 		return runPatchIOSEngineScaffolded(rest)
 	}
 	return fmt.Errorf("unsupported platform %q", platform)
+}
+
+// patchLaneArgs is releaseLaneArgs for `soroq patch --platforms=…`.
+func patchLaneArgs(platform string, rest []string) ([]string, error) {
+	rest = applyPlatformScopedOverrides(platform, rest)
+	// An iOS patch is built with the toolchain that built its BASE, read from the base's own baseline:
+	// the active frontend may be a newer engine (Campus 1.0.43 is an R9 base on a machine whose active
+	// toolchain is R10, and that pairing fails inside the kernel compiler).
+	if platform == "ios" && !hasFlag(rest[:flutterPassthroughStart(rest)], "toolchain") {
+		if tc, ok := deriveIOSPatchToolchainFromBase(releaseProjectDir(rest)); ok {
+			rest = appendLaneFlags(rest, "--toolchain", tc)
+			// ... and with a frontend that declares that toolchain: the active one may be newer.
+			if bin, ok := installedFrontendDeclaring(tc); ok {
+				iosPatchBaseFrontend = soroqFrontendChoice{Bin: bin, Provenance: "the frontend that declares " + tc + ", the base's toolchain"}
+			}
+		}
+	}
+	return withDerivedFlags(platform, releaseProjectDir(rest), rest)
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -447,14 +488,17 @@ func deriveReleaseIDForPlatform(projectDir, platform string) string {
 // explicitly untouched.
 func withDerivedFlags(platform, projectDir string, args []string) ([]string, error) {
 	out := append([]string(nil), args...)
-	if !hasFlag(out, "toolchain") {
+	// What the developer passed is judged on Soroq's own flags only, and what is derived goes before
+	// the `--`: see appendLaneFlags.
+	given := args[:flutterPassthroughStart(args)]
+	if !hasFlag(given, "toolchain") {
 		tc, err := deriveToolchain(platform)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, "--toolchain", tc)
+		out = appendLaneFlags(out, "--toolchain", tc)
 	}
-	if !hasFlag(out, "release-id") {
+	if !hasFlag(given, "release-id") {
 		if rid := deriveReleaseIDForPlatform(projectDir, platform); rid != "" {
 			// A flavored release gets a flavor-qualified id, so two flavors of one version never
 			// claim the same id. Unflavored ids are unchanged.
@@ -463,7 +507,7 @@ func withDerivedFlags(platform, projectDir string, args []string) ([]string, err
 			} else if flavor != "" {
 				rid += "-" + strings.ToLower(flavor)
 			}
-			out = append(out, "--release-id", rid)
+			out = appendLaneFlags(out, "--release-id", derivedReleaseID(projectDir, platform, rid))
 		}
 	}
 	// --api MUST be forwarded, not left to the delegate's own default.
@@ -474,8 +518,8 @@ func withDerivedFlags(platform, projectDir string, args []string) ([]string, err
 	// exited 0 — so it read as success. The next `soroq patch` then correctly resolved the real control
 	// plane and failed with 404 "unknown release", pointing at the patch rather than the release that
 	// silently did half its job.
-	if !hasFlag(out, "api") {
-		out = append(out, "--api", defaultAPIBase())
+	if !hasFlag(given, "api") {
+		out = appendLaneFlags(out, "--api", defaultAPIBase())
 	}
 	return out, nil
 }
@@ -483,7 +527,7 @@ func withDerivedFlags(platform, projectDir string, args []string) ([]string, err
 // releaseProjectDir resolves the project directory the same way the lanes do: --project-dir when given,
 // otherwise the working directory.
 func releaseProjectDir(args []string) string {
-	if v, ok := flagValue(args, "project-dir"); ok && strings.TrimSpace(v) != "" {
+	if v, ok := flagValue(args[:flutterPassthroughStart(args)], "project-dir"); ok && strings.TrimSpace(v) != "" {
 		return v
 	}
 	wd, err := os.Getwd()

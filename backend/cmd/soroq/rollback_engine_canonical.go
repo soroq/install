@@ -130,7 +130,9 @@ func deriveEngineRollbackPlan(projectDir, explicitRuntimeID string) (engineRollb
 		p.SourceRel = projectStatePath(projectDir)
 	}
 	if p.ReleaseID == "" {
-		p.ReleaseID = deriveReleaseIDForPlatform(projectDir, "ios")
+		if composed := deriveReleaseIDForPlatform(projectDir, "ios"); composed != "" {
+			p.ReleaseID = derivedReleaseID(projectDir, "ios", composed)
+		}
 		p.SourceRel = "derived from app id + version"
 	}
 	if p.ReleaseID == "" {

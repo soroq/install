@@ -21,6 +21,7 @@ package main
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -28,13 +29,16 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"soroq/backend/internal/signing"
@@ -428,6 +432,9 @@ auto-detect it (no SOROQ_FLUTTER_BIN). A verified existing install short-circuit
 	if err != nil {
 		return err
 	}
+	if err := restoreInterruptedInstallReplace(versionDir); err != nil {
+		return err
+	}
 
 	// Cache hit path: re-verify the cached manifest signature offline + confirm bin/flutter is present.
 	if !*force {
@@ -488,6 +495,10 @@ auto-detect it (no SOROQ_FLUTTER_BIN). A verified existing install short-circuit
 		return err
 	}
 
+	if err := requireSignedArchiveSize("frontend", manifest.Archive.CompressedBytes); err != nil {
+		return err
+	}
+
 	// Preflight (STDERR): print size/dest and ABORT before downloading if the target filesystem lacks
 	// the PEAK footprint (temp archive + extracted temp dir). Runs BEFORE any byte is fetched.
 	if err := runInstallPreflight(preflightInfo{
@@ -502,12 +513,24 @@ auto-detect it (no SOROQ_FLUTTER_BIN). A verified existing install short-circuit
 		return err
 	}
 
-	tmpArchive, err := os.CreateTemp(root, ".frontend-archive-*.tar.gz")
+	tmpArchivePath, err := archivePartialPath(root, manifest.Archive.SHA256)
 	if err != nil {
 		return err
 	}
-	tmpArchivePath := tmpArchive.Name()
-	defer os.Remove(tmpArchivePath)
+	removeAbandonedArchivePartials(root, tmpArchivePath, time.Now())
+	tmpArchive, err := os.OpenFile(tmpArchivePath, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		return err
+	}
+	// The partial file outlives this process ONLY when the transfer itself failed: then it is a good
+	// prefix and the next run resumes it. Once the download has ended — verified, refused, or used —
+	// it is removed.
+	keepPartial := false
+	defer func() {
+		if !keepPartial {
+			_ = os.Remove(tmpArchivePath)
+		}
+	}()
 	// Banner + live progress go to STDERR only (never STDOUT), and progress is suppressed under --json or
 	// a non-TTY so machine output on stdout is never corrupted.
 	live := stderrIsTTY() && !*jsonOut
@@ -516,10 +539,11 @@ auto-detect it (no SOROQ_FLUTTER_BIN). A verified existing install short-circuit
 	gotSHA, gotSize, err := streamDownloadToFile(manifest.Archive.URL, tmpArchive, prog)
 	tmpArchive.Close()
 	if err != nil {
+		keepPartial = true
 		return fmt.Errorf("download frontend archive: %w", err)
 	}
 	prog.finish()
-	if want := manifest.Archive.CompressedBytes; want > 0 && gotSize != want {
+	if want := manifest.Archive.CompressedBytes; gotSize != want {
 		return fmt.Errorf("REFUSED: frontend archive size mismatch: manifest=%d downloaded=%d bytes (from %s)", want, gotSize, manifest.Archive.URL)
 	}
 	if !strings.EqualFold(gotSHA, strings.TrimSpace(manifest.Archive.SHA256)) {
@@ -657,10 +681,7 @@ func extractFrontendArchive(archivePath, versionDir string, m frontendManifest, 
 		return fmt.Errorf("REFUSED: %w", err)
 	}
 
-	if err := os.RemoveAll(versionDir); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpDir, versionDir); err != nil {
+	if err := replaceInstalledDir(tmpDir, versionDir); err != nil {
 		return err
 	}
 	cleanup = false
@@ -988,9 +1009,32 @@ func flutterRevisionOf(binPath string) (string, error) {
 // check against the signed manifest is unchanged. A server that ignores the range (200) or answers with
 // a range starting anywhere else is not trusted to line up: the file is truncated and the download starts
 // again from byte 0.
+//
+// ACROSS PROCESSES. Whatever dst already holds is treated the same way: the caller opens a file named
+// after the archive's sha256 (archivePartialPath), so its contents are an earlier run's prefix of this
+// very archive. They are hashed and the download continues from their end. A prefix that is wrong is
+// caught where every other corruption is, by the caller's sha256 check, which then deletes the file.
+//
+// STALLS. A socket that stops delivering is not an error the kernel reports for hours. Every phase has
+// its own deadline (archiveDownloadTimeouts) and the body has an IDLE deadline rather than a total one:
+// a 700 MB download at 100 KB/s is slow, progressing and fine; sixty seconds without a single byte is
+// a dead connection, and is retried like any other drop.
 func streamDownloadToFile(rawURL string, dst *os.File, progress io.Writer) (string, int64, error) {
 	h := sha256.New()
-	var written int64
+	if _, err := dst.Seek(0, io.SeekStart); err != nil {
+		return "", 0, err
+	}
+	resumed := []io.Writer{h}
+	if progress != nil {
+		resumed = append(resumed, progress)
+	}
+	written, err := io.Copy(io.MultiWriter(resumed...), dst)
+	if err != nil {
+		return "", 0, err
+	}
+	if written > 0 {
+		fmt.Fprintf(os.Stderr, "resuming an earlier download at %s\n", humanBytes(written))
+	}
 	var lastErr error
 	restart := func() error {
 		if err := dst.Truncate(0); err != nil {
@@ -1006,22 +1050,34 @@ func streamDownloadToFile(rawURL string, dst *os.File, progress io.Writer) (stri
 		}
 		return nil
 	}
-	for attempt := 1; attempt <= archiveDownloadAttempts; attempt++ {
-		if attempt > 1 {
+	client := newArchiveDownloadClient()
+	defer client.CloseIdleConnections()
+	// attempt counts consecutive attempts that got the file NO FURTHER than it had already been. One
+	// that did puts it back to 1: a link that drops every hundred megabytes is making progress and
+	// will finish, and must not be abandoned for having dropped six times along the way. Progress is
+	// measured against the furthest point reached, not against bytes received, so a server that keeps
+	// restarting from byte 0 and failing at the same place still runs out of attempts.
+	furthest := written
+	for attempt := 1; attempt <= archiveDownloadAttempts; {
+		if lastErr != nil {
 			fmt.Fprintf(os.Stderr, "download interrupted (%v); resuming at %s (attempt %d of %d)\n",
 				lastErr, humanBytes(written), attempt, archiveDownloadAttempts)
 			time.Sleep(archiveDownloadBackoff(attempt))
 		}
-		req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
+			cancel()
 			return "", 0, err
 		}
 		if written > 0 {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", written))
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
+			cancel()
 			lastErr = err
+			attempt++
 			continue
 		}
 		switch {
@@ -1032,12 +1088,14 @@ func streamDownloadToFile(rawURL string, dst *os.File, progress io.Writer) (stri
 			if written > 0 {
 				if err := restart(); err != nil {
 					resp.Body.Close()
+					cancel()
 					return "", 0, err
 				}
 			}
 		default:
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
+			cancel()
 			msg := strings.TrimSpace(string(body))
 			if msg == "" {
 				msg = resp.Status
@@ -1047,30 +1105,221 @@ func streamDownloadToFile(rawURL string, dst *os.File, progress io.Writer) (stri
 				return "", 0, lastErr // a 4xx will not fix itself
 			}
 			if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+				// Nothing lies past what is already on disk when the file on disk is the whole
+				// archive: an earlier run finished the download and died before using it.
+				if total, ok := contentRangeTotal(resp.Header.Get("Content-Range")); ok && written > 0 && total == written {
+					return hex.EncodeToString(h.Sum(nil)), written, nil
+				}
 				if err := restart(); err != nil {
 					return "", 0, err
 				}
 			}
+			attempt++
 			continue
 		}
 		writers := []io.Writer{dst, h}
 		if progress != nil {
 			writers = append(writers, progress)
 		}
-		n, err := io.Copy(io.MultiWriter(writers...), resp.Body)
+		body := newIdleTimeoutReader(resp.Body, archiveDownloadTimeouts.IdleRead, cancel)
+		n, err := io.Copy(io.MultiWriter(writers...), body)
+		stalled := body.stop()
 		resp.Body.Close()
+		cancel()
 		written += n
 		if err == nil {
 			return hex.EncodeToString(h.Sum(nil)), written, nil
 		}
+		if stalled {
+			err = fmt.Errorf("the server sent nothing for %s", archiveDownloadTimeouts.IdleRead)
+		}
 		lastErr = err
+		if written > furthest {
+			furthest = written
+			attempt = 1
+		} else {
+			attempt++
+		}
 	}
 	return "", written, fmt.Errorf("download failed after %d attempts: %w", archiveDownloadAttempts, lastErr)
 }
 
-// archiveDownloadAttempts bounds retries: enough to ride out a flaky link, few enough that a download
-// that cannot succeed fails in minutes rather than hours.
+// archiveDownloadAttempts bounds retries that make no progress: enough to ride out a flaky link, few
+// enough that a download that cannot succeed fails in minutes rather than hours.
 const archiveDownloadAttempts = 6
+
+// archiveDownloadTimeouts are the deadlines of one download attempt. There is deliberately no deadline
+// on the whole transfer. A variable so tests can make a stall take milliseconds.
+var archiveDownloadTimeouts = struct {
+	Dial, TLSHandshake, ResponseHeader, IdleRead time.Duration
+}{
+	Dial:           30 * time.Second,
+	TLSHandshake:   30 * time.Second,
+	ResponseHeader: 60 * time.Second,
+	IdleRead:       60 * time.Second,
+}
+
+func newArchiveDownloadClient() *http.Client {
+	return &http.Client{Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: archiveDownloadTimeouts.Dial, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   archiveDownloadTimeouts.TLSHandshake,
+		ResponseHeaderTimeout: archiveDownloadTimeouts.ResponseHeader,
+		IdleConnTimeout:       90 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}}
+}
+
+// idleTimeoutReader aborts a response body that delivers nothing for timeout. Every byte that arrives
+// pushes the deadline out again, so the limit is on silence, never on the length of the download.
+type idleTimeoutReader struct {
+	body    io.Reader
+	timeout time.Duration
+	timer   *time.Timer
+	stalled atomic.Bool
+}
+
+// newIdleTimeoutReader arms the deadline; abort must make a blocked Read on body return (it cancels
+// the request's context).
+func newIdleTimeoutReader(body io.Reader, timeout time.Duration, abort func()) *idleTimeoutReader {
+	r := &idleTimeoutReader{body: body, timeout: timeout}
+	r.timer = time.AfterFunc(timeout, func() {
+		r.stalled.Store(true)
+		abort()
+	})
+	return r
+}
+
+func (r *idleTimeoutReader) Read(p []byte) (int, error) {
+	n, err := r.body.Read(p)
+	if n > 0 {
+		r.timer.Reset(r.timeout)
+	}
+	return n, err
+}
+
+// stop disarms the deadline and reports whether it fired.
+func (r *idleTimeoutReader) stop() bool {
+	r.timer.Stop()
+	return r.stalled.Load()
+}
+
+// contentRangeTotal reads the total length from an unsatisfied-range header, `bytes */<total>`.
+func contentRangeTotal(header string) (int64, bool) {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(header), "bytes */")
+	if !ok {
+		return 0, false
+	}
+	total, err := strconv.ParseInt(rest, 10, 64)
+	if err != nil || total < 0 {
+		return 0, false
+	}
+	return total, true
+}
+
+// archivePartialPath is where a download of the archive with this sha256 is kept while incomplete:
+// <root>/<sha256>.part. The name is the archive's identity, so a later run — of any version being
+// installed — resumes exactly the bytes it needs and never another archive's. It is a regular file,
+// which every listing of the cache root already skips.
+func archivePartialPath(root, archiveSHA256 string) (string, error) {
+	sum := strings.ToLower(strings.TrimSpace(archiveSHA256))
+	if decoded, err := hex.DecodeString(sum); err != nil || len(decoded) != sha256.Size {
+		return "", fmt.Errorf("REFUSED: manifest archive sha256 %q is not a sha256", archiveSHA256)
+	}
+	return filepath.Join(root, sum+".part"), nil
+}
+
+// archivePartialMaxAge is how long an untouched partial download is worth keeping. A partial is only
+// ever resumed by installing the same archive again; one nobody came back for in a week belongs to a
+// version the catalog has moved past, and would otherwise hold up to 1.8 GB for ever.
+const archivePartialMaxAge = 7 * 24 * time.Hour
+
+// removeAbandonedArchivePartials deletes partial downloads in root, other than keep, that have not
+// been written to for archivePartialMaxAge. Only files this CLI names (<sha256>.part) are touched.
+func removeAbandonedArchivePartials(root, keep string, now time.Time) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		path := filepath.Join(root, entry.Name())
+		sum, isPartial := strings.CutSuffix(entry.Name(), ".part")
+		if !isPartial || path == keep || !entry.Type().IsRegular() {
+			continue
+		}
+		if decoded, err := hex.DecodeString(sum); err != nil || len(decoded) != sha256.Size {
+			continue
+		}
+		if info, err := entry.Info(); err == nil && now.Sub(info.ModTime()) > archivePartialMaxAge {
+			_ = os.Remove(path)
+		}
+	}
+}
+
+// installReplacedDirPrefix marks the previous install while its replacement is being moved into place.
+// Dot-prefixed, like .tmp-install-*, so no listing of the cache root reports it as a version.
+const installReplacedDirPrefix = ".replaced-"
+
+func installReplacedDir(versionDir string) string {
+	return filepath.Join(filepath.Dir(versionDir), installReplacedDirPrefix+filepath.Base(versionDir))
+}
+
+// renameInstallDir is os.Rename; a variable so a test can fail the second rename of a replace.
+var renameInstallDir = os.Rename
+
+// replaceInstalledDir moves a verified newDir into place at versionDir. The previous install is renamed
+// aside first and deleted only after the new one is in place, so at every instant one complete install
+// exists on disk: remove-then-rename left a window, minutes long on a 1.8 GB tree, in which a crash or
+// Ctrl-C left the developer with nothing installed and a build that could not run.
+func replaceInstalledDir(newDir, versionDir string) error {
+	if err := restoreInterruptedInstallReplace(versionDir); err != nil {
+		return err
+	}
+	aside := installReplacedDir(versionDir)
+	// With versionDir present, anything still aside is the remains of a replace that finished its
+	// renames and died before cleaning up.
+	if err := os.RemoveAll(aside); err != nil {
+		return err
+	}
+	hadPrevious := true
+	if err := os.Rename(versionDir, aside); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		hadPrevious = false
+	}
+	if err := renameInstallDir(newDir, versionDir); err != nil {
+		if hadPrevious {
+			if restoreErr := os.Rename(aside, versionDir); restoreErr != nil {
+				return fmt.Errorf("%w (the previous install could not be put back and is at %s: %v)", err, aside, restoreErr)
+			}
+		}
+		return err
+	}
+	if hadPrevious {
+		return os.RemoveAll(aside)
+	}
+	return nil
+}
+
+// restoreInterruptedInstallReplace puts back an install that a replace renamed aside and never
+// replaced (the process died between the two renames). Callers run it before asking whether a version
+// is installed, so the interrupted install is found again instead of being downloaded again.
+func restoreInterruptedInstallReplace(versionDir string) error {
+	if _, err := os.Lstat(versionDir); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	aside := installReplacedDir(versionDir)
+	if _, err := os.Lstat(aside); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return os.Rename(aside, versionDir)
+}
 
 // archiveDownloadBackoff is the pause before attempt n (n >= 2): 2 s, 4 s, 8 s, ... capped at 30 s.
 // A variable so tests can make it instant.
@@ -1091,6 +1340,15 @@ var archiveDownloadBackoff = func(attempt int) time.Duration {
 // are symlinked; refusing type 2 outright rejected a correctly signed frontend after its full download.
 // They are also the one entry type that can escape dst without a ".." in its own name -- a link to
 // ../../.. followed by an entry writing through it -- so every link is required to resolve inside dst.
+//
+// That check is on the link's TEXT, and text is not enough: `l1 -> .` and `l1/l2 -> ..` each resolve
+// inside dst lexically, yet an entry named `l2/x` is then written to dst's parent. So nothing is ever
+// created THROUGH a link: every existing directory on the way to an entry must be a real directory
+// (archivePathHasNoLinks), and a file entry replaces whatever is at its path rather than opening it,
+// which would write into the target of a symlink or into every other name of a hardlinked file.
+//
+// The total written is capped (maxExtractedArchiveBytes): the compressed size is verified before
+// extraction, but nothing else bounds what those bytes expand to.
 func untarGzReader(r io.Reader, dst string) error {
 	gz, err := gzip.NewReader(r)
 	if err != nil {
@@ -1103,6 +1361,7 @@ func untarGzReader(r io.Reader, dst string) error {
 		return filepath.IsAbs(p) || p == ".." || strings.HasPrefix(p, ".."+string(filepath.Separator))
 	}
 
+	remaining := maxExtractedArchiveBytes
 	tr := tar.NewReader(gz)
 	for {
 		hdr, err := tr.Next()
@@ -1119,6 +1378,9 @@ func untarGzReader(r io.Reader, dst string) error {
 		clean := filepath.Clean(hdr.Name)
 		if escapes(clean) {
 			return fmt.Errorf("refusing unsafe archive entry %q", hdr.Name)
+		}
+		if err := archivePathHasNoLinks(dst, filepath.Dir(clean)); err != nil {
+			return fmt.Errorf("refusing archive entry %q: %w", hdr.Name, err)
 		}
 		// Skip macOS AppleDouble sidecars (._name). A frontend archive tarred on macOS without
 		// COPYFILE_DISABLE carries a `._foo` metadata file next to every `foo`; git in particular chokes
@@ -1138,16 +1400,28 @@ func untarGzReader(r io.Reader, dst string) error {
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(hdr.Mode)&0o777)
+			// Replace, never open: O_TRUNC on an existing symlink writes into its target, and on a
+			// hardlinked file it rewrites every other name the file has. O_EXCL then guarantees the
+			// bytes go to a file this entry created.
+			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_EXCL, os.FileMode(hdr.Mode)&0o777)
 			if err != nil {
 				return err
 			}
-			if _, err := io.Copy(out, tr); err != nil {
+			// One byte past the allowance is enough to know the cap was crossed.
+			written, err := io.Copy(out, io.LimitReader(tr, remaining+1))
+			if err != nil {
 				out.Close()
 				return err
 			}
 			if err := out.Close(); err != nil {
 				return err
+			}
+			if remaining -= written; remaining < 0 {
+				return fmt.Errorf("refusing archive: it expands to more than %d bytes (reached at %q)",
+					maxExtractedArchiveBytes, hdr.Name)
 			}
 		case tar.TypeSymlink:
 			// A symlink target is relative to the link's OWN directory, so that is where containment is
@@ -1173,19 +1447,75 @@ func untarGzReader(r io.Reader, dst string) error {
 				return fmt.Errorf("refusing archive hardlink %q -> %q: it resolves outside the extraction root",
 					hdr.Name, hdr.Linkname)
 			}
+			// The source is reached without following a link, and must itself be a regular file: a
+			// hardlink to a symlink, or to a file reached through one, names something outside dst.
+			if err := archivePathHasNoLinks(dst, filepath.Dir(linkClean)); err != nil {
+				return fmt.Errorf("refusing archive hardlink %q -> %q: %w", hdr.Name, hdr.Linkname, err)
+			}
+			source := filepath.Join(dst, linkClean)
+			if info, err := os.Lstat(source); err != nil {
+				return fmt.Errorf("refusing archive hardlink %q -> %q: %w", hdr.Name, hdr.Linkname, err)
+			} else if !info.Mode().IsRegular() {
+				return fmt.Errorf("refusing archive hardlink %q -> %q: the target is not a regular file", hdr.Name, hdr.Linkname)
+			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
 			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
 				return err
 			}
-			if err := os.Link(filepath.Join(dst, linkClean), target); err != nil {
+			if err := os.Link(source, target); err != nil {
 				return err
 			}
 		default:
 			return fmt.Errorf("refusing unsupported archive entry type %d for %q", hdr.Typeflag, hdr.Name)
 		}
 	}
+}
+
+// requireSignedArchiveSize refuses a signed manifest that does not state its archive's size (CAT-07).
+// The size check after the download used to be skipped when compressed_bytes was 0, so a manifest
+// without it got no length check at all. Every manifest Soroq has published states it, and both
+// publish paths refuse one that does not, so a missing size is a malformed manifest, not an old one.
+func requireSignedArchiveSize(label string, compressedBytes int64) error {
+	if compressedBytes <= 0 {
+		return fmt.Errorf("REFUSED: the signed %s manifest has no archive compressed_bytes (got %d); the download "+
+			"could not be length-checked, so nothing was downloaded", label, compressedBytes)
+	}
+	return nil
+}
+
+// maxExtractedArchiveBytes caps what one archive may write. The largest archive Soroq ships, the
+// frontend, expands to about 2.4 GB; the cap leaves room for that to grow several times over while
+// still stopping an archive that would fill the disk. A variable so a test can reach it.
+var maxExtractedArchiveBytes int64 = 32 << 30
+
+// archivePathHasNoLinks checks that every EXISTING component of rel under root is a real directory.
+// It uses Lstat, so a symlink is seen as a symlink rather than as what it points to. Components that
+// do not exist yet are fine: MkdirAll creates them as real directories. root itself is not examined;
+// it is the caller's own directory (and on macOS a temp root legitimately sits behind /var -> /private/var).
+func archivePathHasNoLinks(root, rel string) error {
+	if rel == "." || rel == "" {
+		return nil
+	}
+	current := root
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%q is a symlink, and nothing is extracted through a link", current)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%q is not a directory", current)
+		}
+	}
+	return nil
 }
 
 // clearQuarantine best-effort removes the macOS com.apple.quarantine xattr recursively so extracted binaries

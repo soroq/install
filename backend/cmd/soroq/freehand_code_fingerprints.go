@@ -32,9 +32,13 @@ import (
 
 const (
 	freehandCodeFingerprintsCapability = "soroq_code_fingerprints_v1"
-	freehandCodeFingerprintsFlag       = "--soroq_code_fingerprints"
-	freehandCodeFingerprintsFile       = "soroq_code_fingerprints.tsv"
-	freehandCodeFingerprintsSchema     = "soroq.code_fingerprints.v1"
+	// freehandCodeFingerprintsV2Capability is declared (beside v1) by an engine whose fingerprint also covers
+	// the VALUE of every unboxed constant its code loads. A v1 fingerprint does not: see
+	// freehandFingerprintBlindIdentities.
+	freehandCodeFingerprintsV2Capability = "soroq_code_fingerprints_v2"
+	freehandCodeFingerprintsFlag         = "--soroq_code_fingerprints"
+	freehandCodeFingerprintsFile         = "soroq_code_fingerprints.tsv"
+	freehandCodeFingerprintsSchema       = "soroq.code_fingerprints.v1"
 )
 
 var codeFingerprintRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -368,6 +372,25 @@ func pruneFreehandUnchangedMachineCode(projectDir, relDir string, base *Freehand
 			}
 		}
 	}
+	// A v1 fingerprint is blind to the numbers a function loads as unboxed constants: a declaration whose
+	// numbers changed, and everything that absorbed it, keeps its redirect whatever the fingerprints say.
+	blind, err := freehandFingerprintBlindForBase(relDir, base, rep)
+	if err != nil {
+		return nil, err
+	}
+	var stayRedirected []string
+	for id := range same {
+		if blind[id] {
+			stayRedirected = append(stayRedirected, id)
+			delete(same, id)
+		}
+	}
+	if len(stayRedirected) > 0 {
+		sort.Strings(stayRedirected)
+		fmt.Fprintf(os.Stdout, "machine-code comparison: %d declaration(s) stay redirected although their fingerprints match the base's: "+
+			"a number they compile changed, and this base's fingerprints do not cover the value of an unboxed constant: %s\n",
+			len(stayRedirected), strings.Join(stayRedirected, ", "))
+	}
 	if len(same) == 0 {
 		return nil, nil
 	}
@@ -427,6 +450,78 @@ func pruneFreehandUnchangedMachineCode(projectDir, relDir string, base *Freehand
 	fmt.Fprintf(os.Stdout, "machine-code comparison: %d changed declaration(s) compile to the base's own code and stay native: %s\n",
 		len(pruned), strings.Join(pruned, ", "))
 	return pruned, nil
+}
+
+// freehandFingerprintBlindIdentities is the set of identities an EQUAL v1 fingerprint proves nothing about.
+//
+// gen_snapshot's v1 fingerprint hashes an unboxed double or SIMD constant by the pool offset of its load,
+// never by its value (review finding VM2-01, reproduced on engine r76: a candidate whose only change was
+// `0.3` -> `0.4` ended as "nothing to patch"). An int constant ends up as an unboxed double wherever the
+// compiler converts it (`x * 100` on a double, `n / 1000`), with the same result. So:
+//
+//   - a declaration the analyzer marks `numericConstantChanged` (the numbers its kernel body holds differ
+//     from the base's: literals, and numbers anywhere inside a const object, list, map, set or record) is
+//     never pruned;
+//   - neither is any declaration the base's dependency map says absorbed one, through an inline OR a result
+//     edge, transitively: it runs its own copy of the changed number, and its fingerprint is just as blind.
+//
+// A diff without `numericConstantScan` was written by an analyzer that did not look; every declaration
+// whose source changed is then treated as marked, which only ever keeps more redirects. Entries the
+// dependency map added carry no mark of their own (their source did not change) and join through the edges.
+func freehandFingerprintBlindIdentities(rep *FreehandDiffReport, edges []freehandDependencyEdge) map[string]bool {
+	blind := map[string]bool{}
+	var queue []string
+	for _, c := range rep.Changed {
+		ml, _ := c["manifestLine"].(string)
+		if ml == "" || blind[ml] {
+			continue
+		}
+		if added, _ := c["dependencyMapCaller"].(bool); added {
+			continue
+		}
+		if marked, _ := c["numericConstantChanged"].(bool); marked || rep.NumericConstantScan == 0 {
+			blind[ml] = true
+			queue = append(queue, ml)
+		}
+	}
+	callersOf := map[string][]string{}
+	for _, e := range edges {
+		callersOf[e.Callee] = append(callersOf[e.Callee], e.Caller)
+	}
+	for len(queue) > 0 {
+		c := queue[0]
+		queue = queue[1:]
+		for _, caller := range callersOf[c] {
+			if !blind[caller] {
+				blind[caller] = true
+				queue = append(queue, caller)
+			}
+		}
+	}
+	return blind
+}
+
+// freehandFingerprintBlindForBase applies freehandFingerprintBlindIdentities to a base: nothing is blind on
+// a base whose engine declares soroq_code_fingerprints_v2 (its fingerprints cover the values).
+func freehandFingerprintBlindForBase(relDir string, base *FreehandBaselineMeta, rep *FreehandDiffReport) (map[string]bool, error) {
+	caps, err := baseRedirectCapabilities(base)
+	if err != nil {
+		return nil, err
+	}
+	if caps.hasIdentityCapability(freehandCodeFingerprintsV2Capability) {
+		return nil, nil
+	}
+	var edges []freehandDependencyEdge
+	if caps.hasIdentityCapability(freehandDependencyMapCapability) {
+		manifest, err := os.ReadFile(filepath.Join(relDir, "soroq_app_manifest.txt"))
+		if err != nil {
+			return nil, fmt.Errorf("read the base manifest: %w", err)
+		}
+		if edges, err = loadVerifiedBaselineDependencyMap(relDir, base, manifest); err != nil {
+			return nil, fmt.Errorf("load the base's dependency map: %w", err)
+		}
+	}
+	return freehandFingerprintBlindIdentities(rep, edges), nil
 }
 
 // freehandSameMachineCode is the pruning decision: a changed identity whose fingerprint is present in BOTH

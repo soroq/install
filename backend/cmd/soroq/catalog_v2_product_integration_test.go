@@ -41,7 +41,12 @@ func TestSetupHelpExposesTheV2Flags(t *testing.T) {
 func countFiles(t *testing.T, root string) int {
 	t.Helper()
 	n := 0
-	_ = filepath.Walk(root, func(_ string, info os.FileInfo, err error) error {
+	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		// The catalog freshness record (CAT-03) is not an install: the newest verified catalog is
+		// remembered as soon as its signature checks out, whatever the command then decides.
+		if strings.Contains(path, "catalog-freshness") {
+			return nil
+		}
 		if err == nil && info != nil && !info.IsDir() {
 			n++
 		}

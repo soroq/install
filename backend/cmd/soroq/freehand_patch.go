@@ -64,6 +64,27 @@ type FreehandDiffReport struct {
 	UnsupportedCh    []map[string]string `json:"unsupportedChanged"`
 	UnresolvedEdges  []string            `json:"unresolvedEdges"`
 	Counts           map[string]int      `json:"counts"`
+	// ReplacedClasses are the `<library>::<class>` keys of the classes the module replaces whole: every
+	// construction site is patched to build the module's class, so the base's copy of each member only
+	// ever runs on objects created before the patch activated.
+	ReplacedClasses []string `json:"replacedClasses"`
+	// NumericConstantScan is non-zero when the analyzer computed the `numericConstantChanged` marks of
+	// `changed` (freehandFingerprintBlindIdentities); zero means an analyzer that did not look.
+	NumericConstantScan int `json:"numericConstantScan"`
+	// DependencyMapAbsorbersDelivered are the non-patchable callers the base's dependency map says hold a
+	// copy of changed code and that this diff delivers anyway (the analyzer was given the map): a private
+	// static function carried by the module with every referrer patched ("referrers"), or a member of a
+	// class the module replaces whole ("replaced-class"). Caller is the identity without private-key suffixes.
+	DependencyMapAbsorbersDelivered []FreehandAbsorberDelivered `json:"dependencyMapAbsorbersDelivered"`
+	// DependencyMapAbsorbersUndeliverable is the analyzer's reason when it tried to deliver the absorbers
+	// and could not; the diff is then the one it would have produced without the map.
+	DependencyMapAbsorbersUndeliverable string `json:"dependencyMapAbsorbersUndeliverable"`
+}
+
+// FreehandAbsorberDelivered is one entry of FreehandDiffReport.DependencyMapAbsorbersDelivered.
+type FreehandAbsorberDelivered struct {
+	Caller string `json:"caller"`
+	How    string `json:"how"`
 }
 
 // FreehandPatchPlan is the deterministic, fully-bound plan the module generator (Phase E) consumes and
@@ -265,6 +286,37 @@ func bundledPatchAnalyzerFor(flutterRoot string) (string, bool) {
 // runFreehandAnalyzerDiff runs the installed analyzer in --diff mode (baseline source kernel vs candidate
 // source kernel) and returns the parsed report. The analyzer .dill is run by the fork's dart.
 func runFreehandAnalyzerDiff(flutterRoot, baselineSourceDill, candidateSourceDill, packageConfig, outDir, capabilityMapPath string) (*FreehandDiffReport, error) {
+	return runFreehandAnalyzerDiffOverDependencyMap(flutterRoot, baselineSourceDill, candidateSourceDill, packageConfig, outDir, capabilityMapPath, "", "")
+}
+
+// freehandBaseAOTDillForDiff is the base release's AOT kernel (<release>/app.dill, the kernel gen_snapshot
+// compiled) for the analyzer's --base-aot-dill, or "" when it cannot be trusted: absent, not a regular file,
+// or not the bytes the baseline recorded (app_dill_sha256). "" keeps the conservative refusal of every
+// torn-off private function, so an old or damaged baseline never delivers more.
+func freehandBaseAOTDillForDiff(base *FreehandBaselineMeta, relDir string) string {
+	if base == nil || base.AppDillSHA256 == "" {
+		return ""
+	}
+	p := filepath.Join(relDir, "app.dill")
+	if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
+		return ""
+	}
+	if sum, err := sha256OfPath(p); err != nil || !strings.EqualFold(sum, base.AppDillSHA256) {
+		return ""
+	}
+	return p
+}
+
+// runFreehandAnalyzerDiffOverDependencyMap is runFreehandAnalyzerDiff with the base's dependency map
+// (dependencyMapPath, "" for none) handed to the analyzer, so that it delivers the private code that
+// absorbed a changed declaration instead of leaving the closure to refuse it. An analyzer that predates
+// the option ignores it and reports no delivered absorber, which keeps every refusal.
+//
+// baseAOTDill ("" for none) is the base's own AOT kernel (freehandBaseAOTDillForDiff): with it the analyzer
+// refuses a torn-off private function only where the base's compiled code kept a fact about that tear-off
+// (a direct closure call, a closure value); without it, or with an analyzer that predates the option, every
+// such tear-off stays refused.
+func runFreehandAnalyzerDiffOverDependencyMap(flutterRoot, baselineSourceDill, candidateSourceDill, packageConfig, outDir, capabilityMapPath, dependencyMapPath, baseAOTDill string) (*FreehandDiffReport, error) {
 	dart := filepath.Join(flutterRoot, "bin", "cache", "dart-sdk", "bin", "dart")
 	analyzer, err := freehandPatchAnalyzer(flutterRoot)
 	if err != nil {
@@ -289,6 +341,12 @@ func runFreehandAnalyzerDiff(flutterRoot, baselineSourceDill, candidateSourceDil
 	// Flutter-importing package.
 	if capabilityMapPath != "" {
 		args = append(args, "--capability-map", capabilityMapPath)
+	}
+	if dependencyMapPath != "" {
+		args = append(args, "--dependency-map", dependencyMapPath)
+	}
+	if baseAOTDill != "" {
+		args = append(args, "--base-aot-dill", baseAOTDill)
 	}
 	args = withFieldReadFallback(args)
 	cmd := exec.Command(dart, args...)
@@ -442,13 +500,15 @@ func computeFreehandPatchPlan(projectDir, flutterRoot, flavor string, planOpts .
 		os.Remove(candPath)
 		return nil, err
 	}
-	rep, err := runFreehandAnalyzerDiff(
+	rep, err := runFreehandAnalyzerDiffOverDependencyMap(
 		flutterRoot,
 		filepath.Join(relDir, "source_app.dill"),
 		candPath,
 		filepath.Join(projectDir, ".dart_tool", "package_config.json"),
 		diffOut,
 		capMapPath,
+		freehandDependencyMapForDiff(base, relDir),
+		freehandBaseAOTDillForDiff(base, relDir),
 	)
 	if err != nil {
 		os.Remove(candPath)
@@ -1027,6 +1087,9 @@ type changedDecl struct {
 	keyClass     string // class segment parsed from stableKey
 	keyMember    string // member segment parsed from stableKey
 	keyIsFunc    bool   // stableKey kind segment == "function"
+	// stableConstants are the strings the patched declaration hands on exactly as the base's did
+	// (soroq_kernel_analyze/bin/stable_constants.dart). Empty from an analyzer that predates it.
+	stableConstants map[string]bool
 }
 
 // freehandSemanticKinds is the universe of frozen identity kinds — the third segment of a v1 stable
@@ -1220,13 +1283,23 @@ func changedDeclsFromDiff(diffChanged []map[string]any) ([]changedDecl, error) {
 		if !ok {
 			return nil, fmt.Errorf("malformed frozen identity key %q", key)
 		}
+		var stable map[string]bool
+		if list, ok := c["stableConstants"].([]any); ok {
+			stable = make(map[string]bool, len(list))
+			for _, v := range list {
+				if s, ok := v.(string); ok {
+					stable[s] = true
+				}
+			}
+		}
 		out = append(out, changedDecl{
-			manifestLine: ml,
-			stableKey:    key,
-			keyKind:      parts[2],
-			keyClass:     parts[3],
-			keyMember:    parts[4],
-			keyIsFunc:    parts[2] == "function",
+			stableConstants: stable,
+			manifestLine:    ml,
+			stableKey:       key,
+			keyKind:         parts[2],
+			keyClass:        parts[3],
+			keyMember:       parts[4],
+			keyIsFunc:       parts[2] == "function",
 		})
 	}
 	return out, nil

@@ -92,6 +92,10 @@ func fetchVerifiedCatalogV2(base string) (catalogv2.Doc, error) {
 	if err != nil {
 		return catalogv2.Doc{}, err
 	}
+	// v2 has its own timeline: it is published separately from v1 and its generated_at is unrelated.
+	if err := enforceCatalogFreshness(base, "v2", doc.GeneratedAt); err != nil {
+		return catalogv2.Doc{}, err
+	}
 	return doc, nil
 }
 

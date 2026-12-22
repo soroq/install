@@ -50,6 +50,8 @@ package main
 // base's own immutable output: the object graph, and app.dill -- the kernel gen_snapshot compiled, which
 // embeds the base source of every library and carries TFA's annotations.
 //
+//  0b. UNCHANGED VALUE. The analyzer compared both versions of F: the patched F still passes S, and only the
+//     same literals, at every place the base's F did (soroq_kernel_analyze/bin/stable_constants.dart).
 //  1. OWN CODE. G is a closure whose outermost parent is F, or F's tear-off.
 //  2. NOT A DART VALUE. S is not in the kernel's string table. TFA constants come only from kernel
 //     string literals and constants, so a string gen_snapshot synthesized (" in type cast", a folded
@@ -193,6 +195,10 @@ var freehandDependencyMapEngineRevisions = map[string]string{
 	// Fresh engine (2026-12): R76 ported to Flutter 3.50.3 / Dart 3.14.3 (framework 493b58a7, engine
 	// 95122026), one engine for iOS and Android; built from tooling/flutter_matrix/patches/3.50.3.
 	"soroq.ios_engine.493b58a7_95122026.private_state.r76_obfuscation": "3.50.3",
+	// R77 = the same 3.50.3 label at patch revision r77 (the 2026-12-21 fix pass): the dependency map is
+	// written completely with a .count sidecar (soroq_dependency_map_v2), and an instance-call result is not
+	// folded whenever a patchable member can share the selector.
+	"soroq.ios_engine.493b58a7_95122026.private_state.r77_obfuscation": "3.50.3",
 }
 
 // freehandBasePathA reports whether the base was built by an engine known to carry Path A. Both the
@@ -218,6 +224,8 @@ func freehandBasePathA(base *FreehandBaselineMeta) (string, bool) {
 type PathAQuery struct {
 	PropagationQuery
 	LibURI string
+	// Stable holds the constants the patched declaration hands on exactly as the base's did (rule 0b).
+	Stable map[string]bool
 }
 
 type pathAGraph struct {
@@ -740,6 +748,10 @@ func analyzeValuePropagationPathA(graphPath, kernelPath, symbolGraphPath string,
 			if !kernel.hasString(s) {
 				continue // rule 2: not a Dart value at all
 			}
+			// rule 0b: the patched F hands S on exactly as the base's F did, so a base copy of it is not stale.
+			if fp.q.Stable[s] {
+				continue
+			}
 			// rule 3: s can only have left F through a type-flow sink F feeds. Not for a field
 			// initializer: a static final field with a literal initializer is folded by gen_snapshot
 			// itself (BuildStaticGet, has_trivial_initializer) with no annotation.
@@ -881,6 +893,7 @@ func assertFreehandNoFoldedValueForBase(base *FreehandBaselineMeta, relDir strin
 		queries = append(queries, PathAQuery{
 			PropagationQuery: PropagationQuery{Kind: d.keyKind, Class: d.keyClass, VMName: vmName},
 			LibURI:           lib,
+			Stable:           d.stableConstants,
 		})
 	}
 	replaced := map[string]bool{}

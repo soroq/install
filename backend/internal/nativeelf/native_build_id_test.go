@@ -3,6 +3,7 @@ package nativeelf
 import (
 	"bytes"
 	"debug/elf"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
@@ -376,5 +377,52 @@ func TestNativeLibrariesMatchIgnoringBuildIDRejectsSizeMismatch(t *testing.T) {
 	padded := append(append([]byte(nil), candidate...), 0x00)
 	if NativeLibrariesMatchIgnoringBuildID(base, padded) {
 		t.Fatalf("expected differing sizes to be reported as drift")
+	}
+}
+
+// TestGNUBuildIDIdentifiesALibraryAcrossAStrip pins what the Android staleness guard relies on: the
+// build-id is read from the note, differs between two link outputs, and does not move when bytes
+// outside the note change (which is all a strip is, as far as identity goes).
+func TestGNUBuildIDIdentifiesALibraryAcrossAStrip(t *testing.T) {
+	t.Parallel()
+
+	for _, abi := range nativeBuildIDFixtureABIs {
+		a := readNativeBuildIDFixture(t, abi, "a")
+		b := readNativeBuildIDFixture(t, abi, "b")
+
+		idA, okA := GNUBuildID(a)
+		idB, okB := GNUBuildID(b)
+		if !okA || !okB {
+			t.Fatalf("%s: GNUBuildID() failed on a real NDK library", abi)
+		}
+		if len(idA) != 40 || idA == idB {
+			t.Fatalf("%s: build-ids = %q and %q, want two distinct 20-byte ids", abi, idA, idB)
+		}
+		offset := expectedBuildIDDescriptorOffsets[abi]
+		if want := hex.EncodeToString(a[offset : offset+20]); idA != want {
+			t.Fatalf("%s: GNUBuildID() = %q, want the descriptor bytes %q", abi, idA, want)
+		}
+
+		rewritten := append(append([]byte{}, a...), make([]byte, 128)...)
+		if id, ok := GNUBuildID(rewritten); !ok || id != idA {
+			t.Fatalf("%s: build-id changed with bytes outside the note: %q, %v", abi, id, ok)
+		}
+	}
+}
+
+// TestGNUBuildIDReportsNoIdentityWhenThereIsNone keeps the "false" contract: no ELF, or an ELF with
+// no build-id note, has no identity to compare.
+func TestGNUBuildIDReportsNoIdentityWhenThereIsNone(t *testing.T) {
+	t.Parallel()
+
+	if id, ok := GNUBuildID([]byte("not an ELF file")); ok || id != "" {
+		t.Fatalf("GNUBuildID() on garbage = %q, %v; want no identity", id, ok)
+	}
+	// Retyping the note from NT_GNU_BUILD_ID (3) to an unknown type leaves a valid ELF with no build-id.
+	withoutNote := append([]byte{}, readNativeBuildIDFixture(t, "arm64-v8a", "a")...)
+	typeOffset := expectedBuildIDDescriptorOffsets["arm64-v8a"] - 8
+	withoutNote[typeOffset] = 0x7f
+	if id, ok := GNUBuildID(withoutNote); ok || id != "" {
+		t.Fatalf("GNUBuildID() without a build-id note = %q, %v; want no identity", id, ok)
 	}
 }

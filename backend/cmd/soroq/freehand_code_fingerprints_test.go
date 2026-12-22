@@ -1,6 +1,7 @@
 package main
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -42,5 +43,67 @@ func TestCodeFingerprints_CandidateBuildDropsObfuscation(t *testing.T) {
 		"--extra-gen-snapshot-options=--save-obfuscation-map=x", "--flavor", "prod"})
 	if strings.Join(got, " ") != "--dart-define=A=1 --flavor prod" {
 		t.Fatalf("stripObfuscationArgs = %v", got)
+	}
+}
+
+// VM2-01: a v1 fingerprint does not see the value of an unboxed constant, so an equal fingerprint proves
+// nothing for a declaration whose numbers changed, nor for anything that absorbed it (inline or result
+// edge, transitively). Everything else stays prunable.
+func TestCodeFingerprints_NumbersTheFingerprintCannotSee(t *testing.T) {
+	edges := depEdges(t,
+		"inline\t1\tL::::total\tL::::tax",
+		"result\t1\tL::::main\tL::::total",
+		"inline\t1\tL::::other\tL::::fmt",
+		"inline\t0\tL::::_private@1\tL::::tax",
+	)
+	changed := []map[string]any{
+		{"manifestLine": "L::::tax", "numericConstantChanged": true},
+		{"manifestLine": "L::::fmt"},
+		{"manifestLine": "L::::total", "dependencyMapCaller": true},
+		{"manifestLine": "L::::main", "dependencyMapCaller": true},
+		{"manifestLine": "L::::other", "dependencyMapCaller": true},
+	}
+	blind := freehandFingerprintBlindIdentities(&FreehandDiffReport{NumericConstantScan: 1, Changed: changed}, edges)
+	for _, id := range []string{"L::::tax", "L::::total", "L::::main"} {
+		if !blind[id] {
+			t.Fatalf("%s holds (a copy of) the changed number and must never be pruned by fingerprint: %v", id, blind)
+		}
+	}
+	for _, id := range []string{"L::::fmt", "L::::other"} {
+		if blind[id] {
+			t.Fatalf("%s changed no number and absorbed none; it must stay prunable: %v", id, blind)
+		}
+	}
+	// A diff from an analyzer that did not look for changed numbers: every source change counts, and so
+	// does what absorbed it.
+	blind = freehandFingerprintBlindIdentities(&FreehandDiffReport{Changed: changed}, edges)
+	for _, id := range []string{"L::::tax", "L::::fmt", "L::::total", "L::::main", "L::::other"} {
+		if !blind[id] {
+			t.Fatalf("without the analyzer's scan %s must be kept: %v", id, blind)
+		}
+	}
+}
+
+// An engine that declares soroq_code_fingerprints_v2 hashes the values itself: nothing is exempt, and
+// nothing is read to decide it. A v1 base keeps the exemption.
+func TestCodeFingerprints_V2EngineNeedsNoExemption(t *testing.T) {
+	rep := &FreehandDiffReport{NumericConstantScan: 1, Changed: []map[string]any{
+		{"manifestLine": "L::::tax", "numericConstantChanged": true}}}
+	base := func(caps ...string) *FreehandBaselineMeta {
+		c := legacyDefaultRedirectCapabilities("rev", "test")
+		c.IdentityCapabilities = caps
+		return &FreehandBaselineMeta{EngineRev: "rev", RedirectCapabilities: c}
+	}
+	missing := filepath.Join(t.TempDir(), "no-such-release")
+	blind, err := freehandFingerprintBlindForBase(missing, base(freehandCodeFingerprintsCapability, freehandCodeFingerprintsV2Capability), rep)
+	if err != nil || len(blind) != 0 {
+		t.Fatalf("a v2 base exempts nothing: %v %v", blind, err)
+	}
+	blind, err = freehandFingerprintBlindForBase(missing, base(freehandCodeFingerprintsCapability), rep)
+	if err != nil || !blind["L::::tax"] {
+		t.Fatalf("a v1 base keeps the changed number redirected: %v %v", blind, err)
+	}
+	if !freehandKnownIdentityCapabilities[freehandCodeFingerprintsV2Capability] {
+		t.Fatal("soroq_code_fingerprints_v2 must be a known capability, or a base declaring it is refused")
 	}
 }

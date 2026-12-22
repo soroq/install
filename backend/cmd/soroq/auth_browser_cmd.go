@@ -489,14 +489,52 @@ func defaultKeychainAvailable() bool {
 	return err == nil
 }
 
+// keychainSecurityCommand builds the `security` invocation that stores the token. A variable so tests
+// can observe the argv and stdin without touching a real keychain.
+var keychainSecurityCommand = func(args ...string) *exec.Cmd {
+	return exec.Command("security", args...)
+}
+
+// defaultKeychainStoreToken hands the token to `security` on STDIN, through its interactive mode.
+//
+// `security add-generic-password ... -w <token>` put the bearer token in the process's argument list,
+// where any local user can read it with `ps` for as long as the command runs. `security -i` reads the
+// same command from stdin instead, so the argv is just `security -i`. Checked against a throwaway
+// keychain: the item is stored and updated (-U) exactly as before, and the exit status is the stored
+// command's own.
+//
+// The command line is parsed by `security`, so each value is double-quoted and a value holding a
+// character its parser would interpret is not stored at all; the caller then falls back to the 0600
+// config file, as it does for every other keychain failure.
 func defaultKeychainStoreToken(apiBase string, token string) error {
-	cmd := exec.Command("security", "add-generic-password", "-U",
-		"-a", cliTokenKeychainAccount, "-s", cliTokenKeychainService(apiBase), "-w", token)
+	service, serviceOK := quoteForSecurityInteractive(cliTokenKeychainService(apiBase))
+	secret, secretOK := quoteForSecurityInteractive(token)
+	if !serviceOK || !secretOK {
+		return errors.New("keychain store skipped: the value cannot be passed to `security` on stdin unchanged")
+	}
+	cmd := keychainSecurityCommand("-i")
+	cmd.Stdin = strings.NewReader(fmt.Sprintf("add-generic-password -U -a %s -s %s -w %s\n",
+		cliTokenKeychainAccount, service, secret))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("keychain store failed: %s", strings.TrimSpace(string(out)))
+		return fmt.Errorf("keychain store failed: %s", strings.ReplaceAll(strings.TrimSpace(string(out)), token, "[redacted]"))
 	}
 	return nil
+}
+
+// quoteForSecurityInteractive double-quotes value for a `security -i` command line. It reports false
+// for an empty value and for any character that line's parser treats specially or that cannot be on
+// one line: quotes, backslash, control characters and anything outside printable ASCII.
+func quoteForSecurityInteractive(value string) (string, bool) {
+	if value == "" {
+		return "", false
+	}
+	for _, r := range value {
+		if r < 0x20 || r > 0x7e || r == '"' || r == '\'' || r == '\\' {
+			return "", false
+		}
+	}
+	return `"` + value + `"`, true
 }
 
 func defaultKeychainReadToken(apiBase string) (string, error) {

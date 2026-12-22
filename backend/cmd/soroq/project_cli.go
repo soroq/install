@@ -104,26 +104,12 @@ var runFlutterPubAddSoroqFlutter = func(projectDir string) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(flutterBin, "pub", "add", "soroq_flutter")
-	cmd.Dir = projectDir
+	// Quiet by default; --verbose streams the raw output.
+	var stream io.Writer
 	if soroqVerboseBuildOutput() {
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		cmd.Stdin = os.Stdin
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("flutter pub add soroq_flutter failed: %w", err)
-		}
-		return nil
+		stream = os.Stdout
 	}
-	// Quiet by default: capture output and surface it only on failure (use --verbose for raw logs).
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		if trimmed := strings.TrimSpace(string(output)); trimmed != "" {
-			fmt.Fprintln(os.Stderr, trimmed)
-		}
-		return fmt.Errorf("flutter pub add soroq_flutter failed: %w", err)
-	}
-	return nil
+	return runFlutterPub(flutterBin, projectDir, stream, "add", "soroq_flutter")
 }
 
 func runInit(args []string) error {
@@ -261,6 +247,13 @@ func runInit(args []string) error {
 	// manifest_trust is injected additively by ensureManifestTrust below; capture whether the existing
 	// soroq.yaml lacked it so a clean re-run does not falsely report "nothing to do".
 	manifestTrustInjected := status.HasSoroqConfig && !writeConfig && !status.HasManifestTrust
+
+	// Before anything is written or registered: a project that already commits to a signing key must
+	// have that key's seed. `--force` rewrites manifest_trust below, which would erase the pin and let a
+	// fresh clone mint a second key for an app whose shipped builds trust the first.
+	if _, _, err := inspectProjectManifestSeed(status.ProjectDir); err != nil {
+		return err
+	}
 
 	var trust hostedManifestTrustResponse
 	var app *domain.App

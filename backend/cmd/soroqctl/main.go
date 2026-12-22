@@ -70,6 +70,10 @@ func main() {
 		exitIfErr(runManifestKeyringPublic(os.Args[2:]))
 	case "verify-engine-bundle":
 		exitIfErr(runVerifyEngineBundleCmd(os.Args[2:]))
+	case "catalog":
+		exitIfErr(runCatalog(os.Args[2:]))
+	case "release-gate":
+		exitIfErr(runReleaseGate(os.Args[2:], os.Stdout))
 	case "-h", "--help", "help":
 		// Explicit help exits 0 consistently on every platform (a bare invocation still
 		// exits nonzero as a usage error). Keeps CI harnesses simple + cross-platform.
@@ -537,7 +541,10 @@ commands:
   patch-health
   manifest-keygen
   manifest-sign
-  manifest-keyring-public`)
+  manifest-keyring-public
+  catalog verify
+  catalog verify-rollback
+  release-gate verify`)
 }
 
 func parseIntCSV(raw string) ([]int, error) {
