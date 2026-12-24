@@ -354,6 +354,26 @@ type BootReportResponse struct {
 	RolledBackPatchNumbers []int `json:"rolled_back_patch_numbers"`
 }
 
+// PatchHealthDevices is how many phones each list of a PatchHealth would hold.
+type PatchHealthDevices struct {
+	Successful, Failed                                 int
+	VerifiedSuccessful, VerifiedFailed                 int
+	RollbackEligibleSuccessful, RollbackEligibleFailed int
+}
+
+// DeviceCounts gives the totals whether or not the lists of phones were read with this record.
+func (h PatchHealth) DeviceCounts() PatchHealthDevices {
+	if h.Devices != nil {
+		return *h.Devices
+	}
+	return PatchHealthDevices{
+		Successful: len(h.SuccessfulClientIDs), Failed: len(h.FailedClientIDs),
+		VerifiedSuccessful: len(h.VerifiedSuccessfulClientIDs), VerifiedFailed: len(h.VerifiedFailedClientIDs),
+		RollbackEligibleSuccessful: len(h.RollbackEligibleSuccessfulClientIDs),
+		RollbackEligibleFailed:     len(h.RollbackEligibleFailedClientIDs),
+	}
+}
+
 type PatchHealth struct {
 	PatchID             string   `json:"patch_id"`
 	PatchNumber         int      `json:"patch_number"`
@@ -394,6 +414,10 @@ type PatchHealth struct {
 	// both the replay check and the freshness check. Pruning by the same window the freshness check
 	// uses makes the two compose with no gap between them.
 	SeenEvents []SeenRuntimeEvent `json:"seen_events,omitempty"`
+
+	// Devices holds the totals when a store read them WITHOUT the lists above (PatchHealthFor); nil means
+	// the lists are complete. Use DeviceCounts rather than the length of a list.
+	Devices *PatchHealthDevices `json:"-"`
 
 	// Observed says whether ANY report has ever arrived for this patch. Zero successes and no reports
 	// at all are different facts, and rendering the second as "0% adoption" is a delivery claim about
