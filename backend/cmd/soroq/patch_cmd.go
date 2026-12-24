@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -136,6 +137,13 @@ func iosPatchLaneNote(carriesCode bool) string {
 }
 
 // isHelpFlag reports whether an argument is one of the spellings that ask for help.
+// asksForHelp: a help flag among the command's own arguments (what follows `--` is Flutter's). The engine commands read
+// their flags by name, so without this `soroq patch ios --engine --help` built a patch.
+func asksForHelp(args []string) bool {
+	head, _ := splitFlutterPassthrough(args)
+	return slices.Contains(head, "--help") || slices.Contains(head, "-h")
+}
+
 func isHelpFlag(arg string) bool {
 	return arg == "--help" || arg == "-h" || arg == "help"
 }
@@ -821,6 +829,10 @@ func runPatchAndroid(args []string) error {
 		// The candidate builds exactly the base's ABIs: an added or dropped ABI changes native
 		// libraries, which the code-patch lane refuses after the build anyway.
 		flutterBuildArgs, err = withBaseTargetPlatforms(flutterBuildArgs, androidrelease.DeriveABIs(baseSnapshot))
+		if err != nil {
+			return err
+		}
+		flutterBuildArgs, err = withAndroidReleaseDartDefines(status.ProjectDir, resolvedReleaseID, flutterBuildArgs)
 		if err != nil {
 			return err
 		}
@@ -1520,6 +1532,15 @@ func runPatchIOS(args []string) error {
 	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stdout, `usage: soroq patch ios --config-file config.json [--project-dir .] [--api https://api.soroq.dev] [--release-id ios-release] [--release-version latest|1.2.3+45] [--patch-id my-ios-config-patch] [--channel stable] [--track stable|staging|beta] [--rollout 100] [--activation download_only] [--manifest-key-id prod-primary] [--json]`)
+		fmt.Fprintln(os.Stdout, `
+engine lane (changed Dart code):
+  soroq patch ios --engine --rollout <percent> [--project-dir .] [--release-id <id>] [--toolchain <version>]
+      [--track stable|staging|beta] [--patch-id <id>] [--patch-version <n>] [--flavor <name>]
+      [--allow-asset-diffs] [--api <url>] [-- <flutter build flags>]
+
+  Compares the project with the release it patches, builds what changed for the Soroq engine, signs it and
+  publishes it to <percent> of the release's users. Without --rollout the patch is built, not published. The toolchain is the one the release was built with, unless --toolchain names another.
+  --allow-asset-diffs ships a patch whose new icons the store build's icon font does not hold.`)
 	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -1918,15 +1939,14 @@ func buildSimplePatchBundle(manifest domain.PatchManifest, artifactBytes []byte)
 }
 
 func uploadPatchBundleBytes(url string, bundleBytes []byte) error {
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(bundleBytes))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/zip")
-	if err := applyOperatorHeaders(req); err != nil {
-		return err
-	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := doUploadWithRetry(http.DefaultClient, "patch bundle", func() (*http.Request, error) {
+		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(bundleBytes))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/zip")
+		return req, applyOperatorHeaders(req)
+	})
 	if err != nil {
 		return err
 	}

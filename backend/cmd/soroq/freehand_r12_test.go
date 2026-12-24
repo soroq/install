@@ -70,3 +70,40 @@ func TestValidateFreehandSwapEntry(t *testing.T) {
 		t.Fatal("a swap was accepted for a base whose engine cannot swap")
 	}
 }
+
+// Base code that copied a changed function outside the app's patchable code (dart:isolate's runner and the one function an
+// app gives it) is left to the plan, and refuses the patch when the plan leaves it in place.
+func TestAssertFreehandR12Replaces(t *testing.T) {
+	defer resetFreehandR12()
+	const runner, parse = "dart:isolate::_RemoteRunner::_run", "package:app/main.dart::::_parse"
+	for name, c := range map[string]struct {
+		awaited, toSwap []string
+		plan            freehandR12Plan
+		want            string
+	}{
+		"nothing to replace": {},
+		"copy replaced":      {awaited: []string{runner}, plan: freehandR12Plan{Replaced: []string{"a::b::c", runner}}},
+		"copy left": {awaited: []string{runner}, plan: freehandR12Plan{Replaced: []string{"a::b::c"}},
+			want: "why " + runner},
+		"plan of an analyzer that says nothing": {awaited: []string{runner}, want: "why " + runner},
+		"function swapped":                      {toSwap: []string{parse}, plan: freehandR12Plan{Swap: []string{parse}}},
+		"function only carried": {toSwap: []string{parse}, plan: freehandR12Plan{Replaced: []string{parse}},
+			want: "the private function " + parse + " is used as a value"},
+	} {
+		resetFreehandR12()
+		for _, a := range c.awaited {
+			freehandR12.Awaited = append(freehandR12.Awaited, freehandR12Awaited{Caller: a, Refusal: "why " + a})
+		}
+		err := assertFreehandR12Replaces(&FreehandDiffReport{TearOffsToSwap: c.toSwap}, &c.plan)
+		if c.want == "" && err != nil {
+			t.Errorf("%s: refused: %v", name, err)
+		}
+		if c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("%s: got %v, want a refusal saying %q", name, err, c.want)
+		}
+	}
+	freehandR12.Awaited = []freehandR12Awaited{{Caller: runner}}
+	if resetFreehandR12(); freehandR12.Awaited != nil {
+		t.Error("a reset keeps what the last patch awaited")
+	}
+}

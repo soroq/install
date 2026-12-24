@@ -79,6 +79,7 @@ func TestABI_PlantedFailures(t *testing.T) {
 		// real defect instead: an analyzer that emits the WRONG VM name consistently at both ends -- which
 		// is precisely the T001 defect this validator exists to catch.
 		diffEdit func(d []map[string]any)
+		diffAdd  func(d []map[string]any) []map[string]any
 	}{
 		{
 			// A generative constructor is a NON-static VM function. Labelling it static-method makes the
@@ -202,6 +203,50 @@ func TestABI_PlantedFailures(t *testing.T) {
 				abiIndexOf(t, m, "::NamedCtorProbe.seeded")["module_class"] = "EagerProviderProbe"
 			},
 		},
+		{
+			name: "a-name-no-rename-gives", wantMsg: "module_class",
+			edit: func(m map[string]any) {
+				e := abiIndexOf(t, m, "::NamedCtorProbe.seeded")
+				e["module_class"], e["module_member"] = "NamedCtorProbe$cx", "NamedCtorProbe$cx.seeded"
+			},
+		},
+		{
+			// The class took a number in the module and its constructor kept the old name: the VM names it after the class.
+			name: "renamed-class-with-its-old-constructor-name", wantMsg: "!= the VM name",
+			edit: func(m map[string]any) {
+				abiIndexOf(t, m, "::NamedCtorProbe.seeded")["module_class"] = "NamedCtorProbe$c2"
+			},
+		},
+		{
+			// Two libraries' same-named declarations pointed at one: the second silently runs the first's code.
+			name: "two-entries-one-target", wantMsg: "both run the module's",
+			edit: func(m map[string]any) {
+				abi := m["replacement_abi"].([]any)
+				extra := map[string]any{}
+				for k, v := range abiIndexOf(t, m, "::init:gTopLevelFinal") {
+					extra[k] = v
+				}
+				extra["base_identity"] = "package:app/other.dart::::init:gTopLevelFinal"
+				extra["stable_identity"] = strings.Replace(extra["stable_identity"].(string), "package:app/main.dart", "package:app/other.dart", 1)
+				m["replacement_abi"] = append(abi, extra)
+			},
+			diffEdit: func(d []map[string]any) {},
+			diffAdd: func(d []map[string]any) []map[string]any {
+				for _, c := range d {
+					if ml, _ := c["manifestLine"].(string); strings.HasSuffix(ml, "::init:gTopLevelFinal") {
+						other := map[string]any{}
+						for k, v := range c {
+							other[k] = v
+						}
+						other["manifestLine"] = "package:app/other.dart::::init:gTopLevelFinal"
+						other["key"] = strings.Replace(c["key"].(string), "package:app/main.dart", "package:app/other.dart", 1)
+						return append(d, other)
+					}
+				}
+				t.Fatal("no gTopLevelFinal in the diff")
+				return nil
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -211,6 +256,9 @@ func TestABI_PlantedFailures(t *testing.T) {
 			if tc.diffEdit != nil {
 				useDiff = cloneDiff(t, diff)
 				tc.diffEdit(useDiff)
+			}
+			if tc.diffAdd != nil {
+				useDiff = tc.diffAdd(useDiff)
 			}
 			_, err := parseAndValidateModuleManifest(mutated, useDiff, testDependencyDescriptor().DescriptorDigest)
 			if err == nil {
@@ -304,4 +352,102 @@ func cloneDiff(t *testing.T, in []map[string]any) []map[string]any {
 		t.Fatal(err)
 	}
 	return out
+}
+
+// The module numbers the second of two same-named declarations it holds: the entry names what the module declares.
+func TestABIOfADeclarationTheModuleNumbered(t *testing.T) {
+	for _, c := range []struct {
+		name, want string
+		ok         bool
+	}{
+		{"_Header", "_Header", true}, {"_Header$c12", "_Header", true}, {"render$c1", "render", true}, {"get:total$c3", "get:total", true},
+		{"_Header$c", "_Header", false}, {"_Header$c1x", "_Header", false}, {"_HeaderX", "_Header", false}, {"_Head", "_Header", false},
+		{"$c1", "", false}, {"", "", true}, {"", "_Header", false},
+	} {
+		if got := freehandModuleNameOf(c.name, c.want); got != c.ok {
+			t.Errorf("%q for %q: %v", c.name, c.want, got)
+		}
+	}
+}
+
+// A changed declaration may be SWAPPED (its body was copied into the function a reference to it runs), and the forwarder a
+// dynamic call takes may be replaced with it. Both are still checked as the change they belong to.
+func TestABI_ChangedDeclarationsSwappedAndForwarded(t *testing.T) {
+	defer resetFreehandR12()
+	const lib = "package:app/main.dart"
+	dir := t.TempDir()
+	buildFreehandArtifactFrom(t, dir, []abiDecl{
+		{manifestLine: lib + "::Cart::add", stableKey: "v1|" + lib + "|method|Cart|add|ce90b6f0",
+			class: "Cart", member: "add", kind: "instance-member"},
+		{manifestLine: lib + "::::encode", stableKey: "v1|" + lib + "|function||encode|c55a32db",
+			class: "", member: "encode", kind: "function"},
+	})
+	manifest, diff := readArtifactManifestAndDiff(t, dir)
+	forwarder := func(m map[string]any, identity, kind string) {
+		add := abiIndexOf(t, m, "::Cart::add")
+		m["replacement_abi"] = append(m["replacement_abi"].([]any), map[string]any{
+			"base_identity": identity, "stable_identity": "r12|forwarder|" + identity,
+			"module_library": add["module_library"], "module_class": "Cart", "module_member": "soroqDynamic0",
+			"kind": kind, "signature_sha256": add["signature_sha256"],
+		})
+	}
+	swap := func(m map[string]any, suffix string) {
+		e := abiIndexOf(t, m, suffix)
+		e["kind"] = "swap:" + e["kind"].(string)
+	}
+	const dyn = lib + "::Cart::dyn:add"
+	for _, c := range []struct {
+		name, want string // want: what the refusal says, empty when the module is good
+		noSwap     bool   // the base's engine cannot swap
+		edit       func(m map[string]any)
+	}{
+		{name: "swapped function", edit: func(m map[string]any) { swap(m, "::encode") }},
+		{name: "swapped member and its forwarder", edit: func(m map[string]any) {
+			swap(m, "::Cart::add")
+			forwarder(m, dyn, "swap:instance-member")
+		}},
+		{name: "swap on an engine without it", want: "which this base cannot do", noSwap: true,
+			edit: func(m map[string]any) { swap(m, "::encode") }},
+		{name: "swap of the wrong kind", want: "is built by the VM as",
+			edit: func(m map[string]any) { abiIndexOf(t, m, "::Cart::add")["kind"] = "swap:static-method" }},
+		{name: "swap to another member", want: "!= the VM name", edit: func(m map[string]any) {
+			swap(m, "::Cart::add")
+			abiIndexOf(t, m, "::Cart::add")["module_member"] = "remove"
+		}},
+		{name: "swap of an unchanged function", want: "the R12 plan did not name",
+			edit: func(m map[string]any) { forwarder(m, lib+"::Cart::remove", "swap:instance-member") }},
+		{name: "forwarder on an engine without swaps", want: "cannot replace the forwarder", noSwap: true,
+			edit: func(m map[string]any) { forwarder(m, dyn, "swap:instance-member") }},
+		{name: "forwarder of a function that stays", want: "which the module does not replace",
+			edit: func(m map[string]any) { forwarder(m, lib+"::Cart::dyn:remove", "swap:instance-member") }},
+		{name: "forwarder of the wrong kind", want: "cannot replace the forwarder",
+			edit: func(m map[string]any) { forwarder(m, dyn, "swap:static-method") }},
+		{name: "forwarder twice", want: "duplicate", edit: func(m map[string]any) {
+			forwarder(m, dyn, "swap:instance-member")
+			forwarder(m, dyn, "swap:instance-member")
+		}},
+		{name: "forwarder that is not a swap", want: "is not a changed identity",
+			edit: func(m map[string]any) { forwarder(m, dyn, "instance-member") }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			resetFreehandR12()
+			freehandR12.Active, freehandR12.EntrySwap = true, !c.noSwap
+			var m map[string]any
+			if err := json.Unmarshal(manifest, &m); err != nil {
+				t.Fatal(err)
+			}
+			c.edit(m)
+			raw, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = parseAndValidateModuleManifest(raw, diff, testDependencyDescriptor().DescriptorDigest)
+			switch {
+			case c.want == "" && err != nil:
+				t.Fatalf("refused: %v", err)
+			case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
+				t.Fatalf("got %v, want a refusal saying %q", err, c.want)
+			}
+		})
+	}
 }

@@ -66,7 +66,8 @@ package main
 //     gen_snapshot inlined into G (inlined_id_to_function_). Whatever put S in G's pool, it was not a
 //     type-flow fold, so it was not F.
 //  5. G WROTE IT. G's base source (or a function inlined into G, or a const G names from its file, its
-//     library or a library it imports) contains S as a string literal.
+//     library or a library it imports) contains S as a string literal, or G is the getter of a const
+//     variable: the front end computed that value ('App ${Cfg.version}'), so no other code fed it.
 //
 // Anything else is refused, including every G whose declaration cannot be located in the base source
 // (it is then taken to be its whole file for rule 4 and to contain nothing for rule 5). If app.dill is
@@ -199,6 +200,17 @@ var freehandDependencyMapEngineRevisions = map[string]string{
 	// written completely with a .count sidecar (soroq_dependency_map_v2), and an instance-call result is not
 	// folded whenever a patchable member can share the selector.
 	"soroq.ios_engine.493b58a7_95122026.private_state.r77_obfuscation": "3.50.3",
+	// R78 (iOS only) = R77 plus one lookup rule in the VM; gen_snapshot decides exactly as R77's.
+	"soroq.ios_engine.493b58a7_95122026.private_state.r78_obfuscation": "3.50.3",
+	// R79 (iOS only) = R78 plus one identity rule in the VM (and a capability line in the call graph).
+	"soroq.ios_engine.493b58a7_95122026.private_state.r79_obfuscation": "3.50.3",
+	// R80 (iOS only) = R79 with a gen_snapshot that keeps patchable functions out of native callbacks.
+	"soroq.ios_engine.493b58a7_95122026.private_state.r80_obfuscation": "3.50.3",
+	// R81 (iOS only) = R80 with a runtime that finds only a class's own methods and boxes raw integer getters.
+	"soroq.ios_engine.493b58a7_95122026.private_state.r81_obfuscation": "3.50.3",
+	"soroq.ios_engine.493b58a7_95122026.private_state.r82_obfuscation": "3.50.3",
+	"soroq.ios_engine.493b58a7_95122026.private_state.r83_obfuscation": "3.50.3",
+	"soroq.ios_engine.493b58a7_95122026.private_state.r84_obfuscation": "3.50.3",
 }
 
 // freehandBasePathA reports whether the base was built by an engine known to carry Path A. Both the
@@ -419,15 +431,41 @@ func (x *pathASourceIndex) constLits(uri string) map[string]map[string]bool {
 
 // declSource is what the scanner found for one declaration.
 type declSource struct {
-	found  bool
-	why    string
-	lits   map[string]bool
-	idents map[string]bool
-	owner  pathAOwner
+	found bool
+	// isConst: the declaration is a const variable, so the front end computed its value and its getter
+	// holds nothing else.
+	isConst bool
+	why     string
+	lits    map[string]bool
+	idents  map[string]bool
+	owner   pathAOwner
 	// spans is where the declaration's code comes from, in kernel file offsets (UTF-16). When the
 	// declaration could not be located it is the whole file; when even the file is unknown it is nil,
 	// which annotatedWith treats as "may overlap anything".
 	spans []kernelSpan
+}
+
+// memberScopes lists the classes whose source may hold the members of class scope, the likeliest first. That is the
+// class itself, except for one with no body of its own: a mixin application (`_CardState&State&TickerProviderStateMixin`)
+// or a class alias holds copies of its mixins' members, in the file the snapshot names; the mixin applied last wins.
+func (x *pathASourceIndex) memberScopes(o pathAOwner, scope string) []string {
+	scopes := []string{scope}
+	if parts := strings.Split(scope, "&"); len(parts) > 1 {
+		scopes = scopes[:0]
+		for i := len(parts) - 1; i > 0; i-- {
+			scopes = append(scopes, parts[i])
+		}
+	}
+	for i := 0; i < len(scopes) && len(scopes) < 32; i++ {
+		for _, uri := range []string{o.script, o.library} {
+			if f := x.file(uri); f != nil && len(f.aliases[scopes[i]]) > 0 {
+				rest := append([]string{}, scopes[i+1:]...)
+				scopes = append(append(scopes[:i+1], f.aliases[scopes[i]]...), rest...)
+				break
+			}
+		}
+	}
+	return scopes
 }
 
 func (x *pathASourceIndex) declaration(g *pathAGraph, fn int) declSource {
@@ -449,15 +487,37 @@ func (x *pathASourceIndex) declaration(g *pathAGraph, fn int) declSource {
 	var decls []dartDecl
 	var file *dartFile
 	var fileURI string
+	if key == "_enumToString" {
+		// The front end writes it for every enum: `"<Enum>.${_name}"`.
+		return declSource{found: true, owner: o, spans: wholeFile, lits: map[string]bool{scope + ".": true}, idents: map[string]bool{}}
+	}
+	scopes := x.memberScopes(o, scope)
+	keys := []string{key}
+	if strings.Contains(g.p.name(fn), "|get#") {
+		keys = append(keys, "get:"+key) // an extension's getter, or the tear-off of its method
+	} else if strings.Contains(g.p.name(fn), "|set#") {
+		keys = append(keys, "set:"+key)
+	}
+search:
 	for _, uri := range []string{o.script, o.library} {
 		if uri == "" {
 			continue
 		}
 		if f := x.file(uri); f != nil {
-			if d := f.find(scope, key); len(d) > 0 {
-				decls, file, fileURI = d, f, uri
-				break
+			for _, sc := range scopes {
+				for _, k := range keys {
+					if d := f.find(sc, k); len(d) > 0 {
+						decls, file, fileURI, scope = d, f, uri, sc
+						break search
+					}
+				}
 			}
+		}
+	}
+	if file == nil && key == "new "+scope+"." {
+		// A class without a written constructor: its constructor runs the field initializers below and nothing else.
+		if f := x.file(o.script); f != nil && f.implicitConstructor(scope) {
+			file, fileURI = f, o.script
 		}
 	}
 	if file == nil {
@@ -481,9 +541,11 @@ func (x *pathASourceIndex) declaration(g *pathAGraph, fn int) declSource {
 			}
 		}
 	}
-	ds := declSource{found: true, owner: o, lits: map[string]bool{}, idents: map[string]bool{}}
+	ds := declSource{found: true, isConst: !strings.HasPrefix(key, "new "), owner: o,
+		lits: map[string]bool{}, idents: map[string]bool{}}
 	src := x.kernel.sources[fileURI]
 	for _, d := range decls {
+		ds.isConst = ds.isConst && d.isConst
 		for l := range file.literals(d.start, d.end) {
 			ds.lits[l] = true
 		}
@@ -492,6 +554,9 @@ func (x *pathASourceIndex) declaration(g *pathAGraph, fn int) declSource {
 		}
 		b0, b1 := file.span(d)
 		ds.spans = append(ds.spans, kernelSpan{uri: fileURI, start: utf16Offset(src, b0), end: utf16Offset(src, b1)})
+	}
+	if len(ds.spans) == 0 {
+		ds.spans = []kernelSpan{{uri: fileURI}} // it has no source of its own, which is not an unknown source
 	}
 	return ds
 }
@@ -729,7 +794,7 @@ func analyzeValuePropagationPathA(graphPath, kernelPath, symbolGraphPath string,
 		return d
 	}
 	explains := func(ds declSource, s string) bool {
-		return ds.found && (ds.lits[s] || idx.constExplains(ds, s))
+		return ds.found && (ds.isConst || ds.lits[s] || idx.constExplains(ds, s))
 	}
 	label := func(fn, outerFn int) string {
 		o, _ := g.owner(outerFn)
@@ -884,8 +949,17 @@ func assertFreehandNoFoldedValueForBase(base *FreehandBaselineMeta, relDir strin
 		fmt.Fprintf(os.Stderr, "NOTICE: base %s has no app.dill; using the conservative constant-propagation rule\n", rev)
 		return assertFreehandNoFoldedValue(relDir, decls)
 	}
-	queries := make([]PathAQuery, 0, len(decls))
+	// A redirect the R12 plan added has the base's own source: no value of its own changed that a caller could hold.
+	// (One it hands on from a changed callee is that callee's, checked here for it; a caller compiled with other
+	// type-flow facts is stale, and the plan carries it.) It still counts as replaced below.
+	changed := make([]changedDecl, 0, len(decls))
 	for _, d := range decls {
+		if !d.ripple {
+			changed = append(changed, d)
+		}
+	}
+	queries := make([]PathAQuery, 0, len(changed))
+	for _, d := range changed {
 		lib, _, vmName, err := splitIdentity(d.manifestLine)
 		if err != nil {
 			continue
@@ -909,7 +983,7 @@ func assertFreehandNoFoldedValueForBase(base *FreehandBaselineMeta, relDir strin
 		return assertFreehandNoFoldedValue(relDir, decls)
 	}
 	var refusals []string
-	for _, d := range decls {
+	for _, d := range changed {
 		_, _, vmName, err := splitIdentity(d.manifestLine)
 		if err != nil {
 			continue

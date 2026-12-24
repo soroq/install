@@ -594,6 +594,76 @@ func TestPathAOwnClosureIsNotPropagation(t *testing.T) {
 }
 
 // A const the site names, declared in a library it imports, explains its copy.
+// A const composed from other consts holds a string its source never spells. The front end computed it, so its
+// getter never received it from a function that produces the same string.
+func TestPathAConstVariableExplainsItsComposedValue(t *testing.T) {
+	const uri = "package:app/app.dart"
+	run := func(title string) error {
+		src := "const v = '1.0';\n" + title + "\nString about() => 'App 1.0';\n"
+		getter := strings.TrimSuffix(title, ";")
+		b := newNamedProf()
+		top := b.class(uri, "::")
+		_, _, fPool := b.fn(top, "about")
+		b.holds(fPool, "App 1.0")
+		_, _, gPool := b.fn(top, "get:kTitle")
+		b.holds(gPool, "App 1.0")
+		k := &kernelFixture{
+			sources: map[string]string{uri: src},
+			libs: []kfLib{{uri: uri, procs: []kfProc{
+				proc(t, "about", uri, src, "String about() => 'App 1.0';"),
+				proc(t, "kTitle", uri, src, getter),
+			}}},
+			meta: []kfMeta{
+				{repo: "return", target: "proc:about", value: "App 1.0"},
+				{repo: "type", target: "expr:kTitle", value: "App 1.0"},
+			},
+		}
+		base := pathABase(t, b, k, nil)
+		return assertFreehandNoFoldedValueForBase(pathAMeta(pathATestEngine), base, decl("function", uri+"::::about"))
+	}
+	if err := run("const kTitle = 'App ${v}';"); err != nil {
+		t.Fatalf("a const variable's own value was taken for a fold: %v", err)
+	}
+	if err := run("String get kTitle => join(v);"); err == nil {
+		t.Fatal("CONTROL: a getter that computes its value may hold a fold, so this must refuse")
+	}
+}
+
+// A redirect the R12 plan added for the framework code it calls has the base's own source: a constant it shares with
+// other base code is no fold of a changed value (package:path's Context.joinAll and PosixStyle both hold "/").
+func TestPathARippleRedirectIsNotAChangedValue(t *testing.T) {
+	const uri = "package:app/app.dart"
+	src := "String sep() => 'a/b';\nString get other => join(v);\n"
+	b := newNamedProf()
+	top := b.class(uri, "::")
+	_, _, fPool := b.fn(top, "sep")
+	b.holds(fPool, "a/b")
+	_, _, gPool := b.fn(top, "get:other")
+	b.holds(gPool, "a/b")
+	k := &kernelFixture{
+		sources: map[string]string{uri: src},
+		libs: []kfLib{{uri: uri, procs: []kfProc{
+			proc(t, "sep", uri, src, "String sep() => 'a/b';"),
+			proc(t, "other", uri, src, "String get other => join(v);"),
+		}}},
+		meta: []kfMeta{
+			{repo: "return", target: "proc:sep", value: "a/b"},
+			{repo: "type", target: "expr:other", value: "a/b"},
+		},
+	}
+	base := pathABase(t, b, k, nil)
+	d := decl("function", uri+"::::sep")
+	if err := assertFreehandNoFoldedValueForBase(pathAMeta(pathATestEngine), base, d); err == nil {
+		t.Fatal("CONTROL: a changed declaration whose value a caller folded must refuse")
+	}
+	for i := range d {
+		d[i].ripple = true
+	}
+	if err := assertFreehandNoFoldedValueForBase(pathAMeta(pathATestEngine), base, d); err != nil {
+		t.Fatalf("a ripple redirect was judged as a changed value: %v", err)
+	}
+}
+
 func TestPathAConstInImportedLibraryExplains(t *testing.T) {
 	const constsURI = "package:app/strings.dart"
 	const constsSrc = "class AppStrings {\n  static const update = 'Update';\n}\n"

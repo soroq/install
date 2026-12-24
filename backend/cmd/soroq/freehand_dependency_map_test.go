@@ -652,6 +652,42 @@ func TestDependencyExpansion_NonPatchableAbsorberRefusesThePatch(t *testing.T) {
 	}
 }
 
+// B.g absorbed the changed A.f and its own signature changes too: the diff carries it as new code with every caller
+// patched, so it needs no redirect, and C.h -- which absorbed the old B.g -- does, as stale code.
+func TestDependencyExpansion_AbsorberDeliveredAsNewCodeIsNotAddedAgain(t *testing.T) {
+	relDir, base := r8Base(t,
+		"inline\t1\t"+depMapTestLib+"::B::g\t"+depMapTestLib+"::A::f",
+		"inline\t1\t"+depMapTestLib+"::C::h\t"+depMapTestLib+"::B::g",
+	)
+	diffPath, rep, _ := writeDiff(t)
+	rep.NewCodeClosure = []map[string]any{{"key": depKey("method", "B", "g"), "manifestLine": depMapTestLib + "::B::g"}}
+	var calls kernelCalls
+	added, err := expandFreehandChangedSetOverDependencyMap(base, relDir, rep, diffPath, fakeKernels(&calls, "int", "int"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := callerIDs(added); !reflect.DeepEqual(got, []string{depMapTestLib + "::C::h"}) {
+		t.Fatalf("added = %v", got)
+	}
+	for _, c := range rep.Changed {
+		if c["manifestLine"] == depMapTestLib+"::C::h" && c["forced"] != true {
+			t.Error("a caller holding the old copy may be pruned as unchanged")
+		}
+	}
+	if want := []string{depMapTestLib + "::A::f", depMapTestLib + "::C::h"}; !reflect.DeepEqual(rep.ChangedPatchable, want) {
+		t.Fatalf("changedPatchable = %v", rep.ChangedPatchable)
+	}
+
+	// Nothing else to add: the diff stays as it is.
+	relDir, base = r8Base(t, "inline\t1\t"+depMapTestLib+"::B::g\t"+depMapTestLib+"::A::f")
+	diffPath, rep, before := writeDiff(t)
+	rep.NewCodeClosure = []map[string]any{{"key": depKey("method", "B", "g"), "manifestLine": depMapTestLib + "::B::g"}}
+	added, err = expandFreehandChangedSetOverDependencyMap(base, relDir, rep, diffPath, fakeKernels(&calls, "int", "int"))
+	if after, _ := os.ReadFile(diffPath); err != nil || len(added) != 0 || string(after) != string(before) {
+		t.Fatalf("added %v, err %v, diff rewritten %v", callerIDs(added), err, string(after) != string(before))
+	}
+}
+
 func TestDependencyExpansion_UnresolvableCallerFailsClosed(t *testing.T) {
 	relDir, base := r8Base(t, "inline\t1\t"+depMapTestLib+"::B::g\t"+depMapTestLib+"::A::f")
 	diffPath, rep, _ := writeDiff(t)
@@ -686,6 +722,58 @@ func TestDependencyExpansion_ReceiverCallerRefusedWhenAClassLayoutMoved(t *testi
 	after, _ := os.ReadFile(diffPath)
 	if !bytes.Equal(before, after) {
 		t.Fatal("a refused expansion must leave the diff untouched")
+	}
+}
+
+// The analyzer says which classes moved, so a field change of a class no added caller runs on refuses nothing.
+func TestDependencyExpansion_OnlyTheReceiversOwnClassLayoutCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		moved   []string
+		refused bool
+	}{
+		{"another class moved", []string{depMapTestLib + "::Z"}, false},
+		{"none moved", []string{}, false},
+		{"the receiver's class moved", []string{depMapTestLib + "::B"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			relDir, base := r8Base(t, "inline\t1\t"+depMapTestLib+"::B::g\t"+depMapTestLib+"::A::f")
+			diffPath, rep, _ := writeDiff(t)
+			rep.LayoutChangedClasses = tc.moved
+			var calls kernelCalls
+			added, err := expandFreehandChangedSetOverDependencyMap(base, relDir, rep, diffPath, fakeKernels(&calls, "int", "String"))
+			if tc.refused {
+				if err == nil || !strings.Contains(err.Error(), "base receiver") {
+					t.Fatalf("a caller running on an object of a class whose fields moved must be refused: %v", err)
+				}
+				return
+			}
+			if err != nil || !reflect.DeepEqual(callerIDs(added), []string{depMapTestLib + "::B::g"}) {
+				t.Fatalf("%v %v", callerIDs(added), err)
+			}
+		})
+	}
+}
+
+// A member of a class the module replaces whole because its fields moved is not redirected (its new body fits no base
+// object, and none is ever built); what absorbed it is, and is never pruned as unchanged.
+func TestDependencyExpansion_MemberOfAClassReplacedForItsFieldsIsNotRedirected(t *testing.T) {
+	relDir, base := r8Base(t,
+		"inline\t1\t"+depMapTestLib+"::B::g\t"+depMapTestLib+"::A::f",
+		"inline\t1\t"+depMapTestLib+"::C::h\t"+depMapTestLib+"::B::g")
+	base.ColdStartOrdering = freehandOrderingActivateBeforeMain
+	diffPath, rep, _ := writeDiff(t)
+	rep.LayoutChangedClasses = []string{depMapTestLib + "::B"}
+	rep.ReplacedClasses = []string{depMapTestLib + "::B"}
+	var calls kernelCalls
+	added, err := expandFreehandChangedSetOverDependencyMap(base, relDir, rep, diffPath, fakeKernels(&calls, "int", "String"))
+	if err != nil || !reflect.DeepEqual(callerIDs(added), []string{depMapTestLib + "::C::h"}) {
+		t.Fatalf("%v %v", callerIDs(added), err)
+	}
+	for _, c := range rep.Changed {
+		if c["manifestLine"] == depMapTestLib+"::C::h" && c["forced"] != true {
+			t.Fatalf("what absorbed a member of the replaced class must be forced: %v", c)
+		}
 	}
 }
 

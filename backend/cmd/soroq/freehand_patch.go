@@ -68,6 +68,11 @@ type FreehandDiffReport struct {
 	// construction site is patched to build the module's class, so the base's copy of each member only
 	// ever runs on objects created before the patch activated.
 	ReplacedClasses []string `json:"replacedClasses"`
+	// LayoutChangedClasses are the `<library>::<class>` keys of the classes of both programs whose fields, their app
+	// superclasses' included, differ; nil from an analyzer that did not say.
+	LayoutChangedClasses []string `json:"layoutChangedClasses,omitempty"`
+	// R12NotRedirectable are changed declarations the R12 plan took out of Changed (freehandR12Plan.NotRedirectable).
+	R12NotRedirectable []map[string]any `json:"r12NotRedirectable,omitempty"`
 	// NumericConstantScan is non-zero when the analyzer computed the `numericConstantChanged` marks of
 	// `changed` (freehandFingerprintBlindIdentities); zero means an analyzer that did not look.
 	NumericConstantScan int `json:"numericConstantScan"`
@@ -79,6 +84,9 @@ type FreehandDiffReport struct {
 	// DependencyMapAbsorbersUndeliverable is the analyzer's reason when it tried to deliver the absorbers
 	// and could not; the diff is then the one it would have produced without the map.
 	DependencyMapAbsorbersUndeliverable string `json:"dependencyMapAbsorbersUndeliverable"`
+	// TearOffsToSwap are private functions whose tear-off some base code holds as a constant: the patch delivers them
+	// only when its plan swaps them (assertFreehandR12Replaces).
+	TearOffsToSwap []string `json:"tearOffsToSwap,omitempty"`
 }
 
 // FreehandAbsorberDelivered is one entry of FreehandDiffReport.DependencyMapAbsorbersDelivered.
@@ -123,12 +131,11 @@ type FreehandPatchPlan struct {
 	DependencyMapCallers []FreehandDependencyMapCaller `json:"dependency_map_callers,omitempty"`
 
 	// Internal (not serialized): paths retained for the module-synthesis step. The caller must clean up.
-	candidateKernelPath string                     `json:"-"`
-	diffJSONPath        string                     `json:"-"`
-	recipe              FreehandSourceKernelRecipe `json:"-"`
-	relDir              string                     `json:"-"`
-	inputDigest         string                     `json:"-"`
-	capabilityMapPath   string                     `json:"-"`
+	candidateKernelPath string `json:"-"`
+	diffJSONPath        string `json:"-"`
+	relDir              string `json:"-"`
+	inputDigest         string `json:"-"`
+	capabilityMapPath   string `json:"-"`
 	// obfuscation is the VERIFIED baseline's own binding, carried here so every downstream step reads
 	// obfuscation state from the base rather than from this command's arguments. Nil for a base that
 	// was not obfuscated, which is every base built before R6.
@@ -348,7 +355,12 @@ func runFreehandAnalyzerDiffOverDependencyMap(flutterRoot, baselineSourceDill, c
 	if baseAOTDill != "" {
 		args = append(args, "--base-aot-dill", baseAOTDill)
 	}
-	args = withFieldReadFallback(args)
+	// The R12 plan runs after this diff on every base with a call graph: base code compiled on a fact about a private
+	// function's tear-off that the patched program no longer upholds is replaced by the patch, not a reason to refuse.
+	if baseAOTDill != "" && freehandR12.CallGraphPath != "" {
+		args = append(args, "--r12-follows")
+	}
+	args = withFreehandTargetOS(withFieldReadFallback(args))
 	cmd := exec.Command(dart, args...)
 	out, err := cmd.CombinedOutput()
 	// exit 4 = blockers present (a valid, reportable outcome); other non-zero = real failure.
@@ -396,11 +408,17 @@ func computeFreehandPatchPlan(projectDir, flutterRoot, flavor string, planOpts .
 	if err != nil {
 		return nil, fmt.Errorf("baseline verification failed (freehand patch refused): %w", err)
 	}
+	if err := assertFreehandProjectPath(projectDir, freehandBaseInterfaceValidationPath(relDir, base)); err != nil {
+		return nil, fmt.Errorf("freehand patch refused — %w", err)
+	}
 	freehandFieldReadFallback = freehandBaseReadsDroppedFields(base)
 	if freehandFieldLayoutPath, err = verifiedBaselineFieldLayoutPath(relDir, base); err != nil {
 		return nil, fmt.Errorf("baseline verification failed (freehand patch refused): %w", err)
 	}
 	resetFreehandR12()
+	if len(planOpts) > 0 {
+		freehandR12.Copied = planOpts[0].r12Copied
+	}
 	if freehandR12.CallGraphPath, err = verifiedBaselineCallGraphPath(relDir, base); err != nil {
 		return nil, fmt.Errorf("baseline verification failed (freehand patch refused): %w", err)
 	}
@@ -412,6 +430,9 @@ func computeFreehandPatchPlan(projectDir, flutterRoot, flavor string, planOpts .
 	// runtime ("new base identity not found"). A plain/reused Flutter build carries no retention evidence.
 	if err := requireFreehandRetention(base); err != nil {
 		return nil, fmt.Errorf("freehand patch refused — base is not a verified-retention freehand build: %w", err)
+	}
+	if err := requireObfuscatedBaseSourceNames(base); err != nil {
+		return nil, fmt.Errorf("freehand patch refused — %w", err)
 	}
 
 	// Source-integrity: snapshot the COMPLETE resolved compilation input set (app + path-package sources,
@@ -465,6 +486,35 @@ func computeFreehandPatchPlan(projectDir, flutterRoot, flavor string, planOpts .
 	if err := assertRecipeReproducible(projectDir, flutterRoot, recipe, flavor); err != nil {
 		return nil, fmt.Errorf("candidate source-kernel recipe is not reproducible against this baseline: %w", err)
 	}
+	// The patch's own code is compiled as the app was built (freehand_dart_defines.go).
+	if len(planOpts) == 0 {
+		planOpts = []freehandPlanOptions{{}}
+	}
+	appRecipe := recipe
+	defines, buildArgs, note, err := patchDartDefines(projectDir, recipe, planOpts[0].passthrough)
+	if err != nil {
+		return nil, err
+	}
+	if note != "" {
+		fmt.Fprintln(os.Stdout, note)
+	}
+	appRecipe.DartDefines = withFlavorDefine(defines, flavor)
+	planOpts[0].passthrough = buildArgs // the candidate build is given the same defines
+	if planOpts[0].toolchain != "" {
+		if appRecipe.BuildMode, err = iosToolchainDartMode(planOpts[0].toolchain); err != nil {
+			return nil, err
+		}
+	}
+	// A release records the mode it was built in, and the diff compares kernels of one mode. A base an older CLI
+	// recorded says "profile" (its source kernel is one, whatever the app is) and names no defines: its diff is
+	// made in that mode, and the module from a second kernel, compiled as the app is.
+	diffAsApp := recipe.BuildMode == appRecipe.BuildMode
+	if !diffAsApp && recipe.BuildMode != freehandRecipeProfileMode {
+		return nil, fmt.Errorf("this base is a %s build and the toolchain builds %s apps: patch it with the toolchain that built it", recipe.BuildMode, appRecipe.BuildMode)
+	}
+	if diffAsApp {
+		recipe = appRecipe
+	}
 	// The recipe compiles the generated zero-touch bootstrap. Regenerate it from the project's inputs now,
 	// exactly as the candidate build below will: the copy on disk is whatever the LAST release or patch of
 	// this project wrote, so compiling it as found (R75d device lane: a later release built without
@@ -475,11 +525,7 @@ func computeFreehandPatchPlan(projectDir, flutterRoot, flavor string, planOpts .
 		if err != nil {
 			return nil, fmt.Errorf("resolve iOS manifest-signing key: %w", err)
 		}
-		var passthrough []string
-		if len(planOpts) > 0 {
-			passthrough = planOpts[0].passthrough
-		}
-		if _, err := prepareFreehandZeroTouch(projectDir, pinnedKeyHex, stripObfuscationArgs(passthrough)); err != nil {
+		if _, err := prepareFreehandZeroTouch(projectDir, pinnedKeyHex, stripObfuscationArgs(planOpts[0].passthrough)); err != nil {
 			return nil, fmt.Errorf("generate zero-touch freehand runtime wiring: %w", err)
 		}
 	}
@@ -528,6 +574,15 @@ func computeFreehandPatchPlan(projectDir, flutterRoot, flavor string, planOpts .
 	if !rep.Supported {
 		return nil, fmt.Errorf("freehand diff did not produce a supported patch (no changed patchable declarations)")
 	}
+	if !diffAsApp {
+		// (The same file: everything from here on reads the program the module is made from.)
+		if candSHA, err = generateFreehandSourceKernel(projectDir, flutterRoot, appRecipe, candPath); err != nil {
+			os.Remove(candPath)
+			os.RemoveAll(diffOut)
+			os.Remove(capMapPath)
+			return nil, fmt.Errorf("compile candidate source kernel: %w", err)
+		}
+	}
 	// DEPENDENCY-MAP EXPANSION (R8 bases only). Runs BEFORE every gate below, so the private-identity
 	// gate, the capability gate, the fold check, synthesis and the ABI bijection all see the same expanded
 	// set. A base without the capability returns nil and nothing here changes.
@@ -548,7 +603,7 @@ func computeFreehandPatchPlan(projectDir, flutterRoot, flavor string, planOpts .
 	}
 	// MACHINE-CODE PRUNING (bases whose engine declares soroq_code_fingerprints_v1): a changed declaration
 	// that compiles to exactly the base's machine code keeps running natively instead of being redirected.
-	if len(planOpts) > 0 && planOpts[0].toolchain != "" {
+	if planOpts[0].toolchain != "" {
 		if _, perr := pruneFreehandUnchangedMachineCode(projectDir, relDir, base, rep, filepath.Join(diffOut, "freehand_diff.json"),
 			freehandExpansionKernels{
 				Candidate: func() ([]freehandKernelSymbol, error) {
@@ -566,6 +621,12 @@ func computeFreehandPatchPlan(projectDir, flutterRoot, flavor string, planOpts .
 			}
 			return nil, fmt.Errorf("freehand patch refused — %w", perr)
 		}
+	}
+	if err := assertBuiltWithDartDefines(projectDir, planStart, appRecipe.DartDefines); err != nil {
+		os.Remove(candPath)
+		os.RemoveAll(diffOut)
+		os.Remove(capMapPath)
+		return nil, err
 	}
 	// FRAMEWORK RIPPLE (engine R12, freehand_r12.go): app members whose framework callees compiled
 	// differently join the changed set AFTER pruning (their own machine code may well be identical).
@@ -711,7 +772,6 @@ func computeFreehandPatchPlan(projectDir, flutterRoot, flavor string, planOpts .
 		DependencyMapCallers:       depMapCallers,
 		candidateKernelPath:        candPath,
 		diffJSONPath:               filepath.Join(diffOut, "freehand_diff.json"),
-		recipe:                     recipe,
 		relDir:                     relDir,
 		obfuscation:                base.Obfuscation,
 		interfaceValidation:        freehandBaseInterfaceValidationPath(relDir, base),
@@ -725,8 +785,9 @@ var errFreehandNoOp = fmt.Errorf("no patchable change detected between the base 
 
 // assertRecipeReproducible re-derives the recipe from the CURRENT project + flutterRoot and confirms its
 // digest matches the baseline recipe — i.e. the candidate would be compiled with the same frontend,
-// platform, package_config, defines, and experiments. A mismatch (changed compile option / package
-// config / defines / frontend) is refused BEFORE compiling the candidate.
+// platform, package_config, and experiments. A mismatch (changed compile option / package config /
+// frontend) is refused BEFORE compiling the candidate. The build mode and the defines are the caller's: a define
+// may change in a patch, which the diff then sees as changed constants.
 func assertRecipeReproducible(projectDir, flutterRoot string, want FreehandSourceKernelRecipe, flavor string) error {
 	// Said plainly before the digest comparison, which would refuse it anyway: a patch is compiled for
 	// its base's flavor (FLUTTER_APP_FLAVOR is part of the compiled Dart).
@@ -734,7 +795,7 @@ func assertRecipeReproducible(projectDir, flutterRoot string, want FreehandSourc
 		return fmt.Errorf("this base was built as %s, the patch as %s: build the patch with the base's flavor (FLUTTER_APP_FLAVOR is compiled into the Dart)",
 			describeFlavor(want.Flavor), describeFlavor(flavor))
 	}
-	got, err := buildFreehandSourceKernelRecipe(projectDir, flutterRoot, flavor)
+	got, err := buildFreehandSourceKernelRecipe(projectDir, flutterRoot, flavor, want.BuildMode, want.DartDefines)
 	if err != nil {
 		return err
 	}
@@ -766,9 +827,11 @@ func assertRecipeReproducible(projectDir, flutterRoot string, want FreehandSourc
 					return want.Schema
 				}(), freehandRecipeSchemaV2, wd[:12], gd[:12])
 		}
+		// (Names only: a define's value is often a key.)
+		want.DartDefines, got.DartDefines = dartDefineNames(want.DartDefines), dartDefineNames(got.DartDefines)
 		wj, _ := json.Marshal(want)
 		gj, _ := json.Marshal(got)
-		return fmt.Errorf("immutable toolchain recipe digest changed vs base (Flutter/Dart/frontend/platform/build-mode/defines/experiments differ — these cannot change in a patch): base=%s current=%s\n  base recipe:    %s\n  current recipe: %s", wd[:12], gd[:12], wj, gj)
+		return fmt.Errorf("immutable toolchain recipe digest changed vs base (Flutter/Dart/frontend/platform/experiments differ — these cannot change in a patch): base=%s current=%s\n  base recipe:    %s\n  current recipe: %s", wd[:12], gd[:12], wj, gj)
 	}
 	return nil
 }
@@ -1039,6 +1102,8 @@ type freehandModuleManifest struct {
 	// R12CopiedClasses are the base classes (`lib|Class`) the module defines copies of while base code reads
 	// their fields: the R12 plan the module was built with accounts for them (the CLI re-plans with them).
 	R12CopiedClasses []string `json:"r12_copied_classes,omitempty"`
+	// R12UnusedSwaps are the planned swaps it leaves out: see dropFreehandR12UnusedSwaps.
+	R12UnusedSwaps []string `json:"r12_unused_swaps,omitempty"`
 	// DependencyDescriptorDigest is the dependency delta this module was synthesized under. Because the
 	// manifest's SHA is bound into the artifact id, this makes the dependency descriptor part of the
 	// artifact's identity: swapping in a different descriptor changes the artifact.
@@ -1090,6 +1155,8 @@ type changedDecl struct {
 	// stableConstants are the strings the patched declaration hands on exactly as the base's did
 	// (soroq_kernel_analyze/bin/stable_constants.dart). Empty from an analyzer that predates it.
 	stableConstants map[string]bool
+	// ripple: the R12 plan redirects it for the framework code it calls or inlines; its own source did not change.
+	ripple bool
 }
 
 // freehandSemanticKinds is the universe of frozen identity kinds — the third segment of a v1 stable
@@ -1294,6 +1361,7 @@ func changedDeclsFromDiff(diffChanged []map[string]any) ([]changedDecl, error) {
 		}
 		out = append(out, changedDecl{
 			stableConstants: stable,
+			ripple:          c["r12"] == true,
 			manifestLine:    ml,
 			stableKey:       key,
 			keyKind:         parts[2],
@@ -1379,7 +1447,9 @@ func parseAndValidateModuleManifest(manifestBytes []byte, diffChanged []map[stri
 	}
 	seenLine := make(map[string]bool, len(m.ReplacementABI))
 	seenStable := make(map[string]bool, len(m.ReplacementABI))
+	seenTarget := make(map[string]string, len(m.ReplacementABI)) // module class::member -> the base identity it replaces
 	swapsSeen := 0
+	forwarders := map[string]string{} // the forwarder of a dynamic call -> the function it forwards to
 	for _, e := range m.ReplacementABI {
 		if e.BaseIdentity == "" || e.StableIdentity == "" || e.ModuleMember == "" || e.Kind == "" {
 			return "", fmt.Errorf("replacement_abi entry missing required field: %+v", e)
@@ -1393,6 +1463,26 @@ func parseAndValidateModuleManifest(manifestBytes []byte, diffChanged []map[stri
 		}
 		// ENGINE R12 SWAP: a framework function the plan named, pointed at the module's copy. It is not a
 		// changed declaration of the app, so it is checked against the plan's swap set instead.
+		// A CHANGED declaration can be swapped as well: one whose body the compiler copied into the function a reference
+		// to it runs, which a redirect at its own entry does not reach. It is checked as the change it is, below.
+		if _, changed := wantByLine[e.BaseIdentity]; changed && strings.HasPrefix(e.Kind, freehandSwapKindPrefix) {
+			if !freehandR12.Active || !freehandR12.EntrySwap {
+				return "", fmt.Errorf("replacement_abi entry %s swaps a base function, which this base cannot do", e.BaseIdentity)
+			}
+			e.Kind = strings.TrimPrefix(e.Kind, freehandSwapKindPrefix)
+		}
+		// The forwarder a dynamic call of a replaced function takes: the function itself must be replaced too.
+		if of, ok := freehandForwarderOf(e.BaseIdentity); ok && strings.HasPrefix(e.Kind, freehandSwapKindPrefix) {
+			if !freehandR12.Active || !freehandR12.EntrySwap || e.Kind != freehandSwapKindPrefix+"instance-member" {
+				return "", fmt.Errorf("replacement_abi entry %s (%s) cannot replace the forwarder of a dynamic call", e.BaseIdentity, e.Kind)
+			}
+			if seenLine[e.BaseIdentity] {
+				return "", fmt.Errorf("duplicate replacement_abi base_identity %s", e.BaseIdentity)
+			}
+			seenLine[e.BaseIdentity] = true
+			forwarders[e.BaseIdentity] = of
+			continue
+		}
 		if strings.HasPrefix(e.Kind, freehandSwapKindPrefix) {
 			if err := validateFreehandSwapEntry(freehandABIEntryView{BaseIdentity: e.BaseIdentity, Kind: e.Kind}); err != nil {
 				return "", err
@@ -1430,7 +1520,7 @@ func parseAndValidateModuleManifest(manifestBytes []byte, diffChanged []map[stri
 			return "", fmt.Errorf("replacement_abi entry %s stable_identity %q != frozen key %q", e.BaseIdentity, e.StableIdentity, d.stableKey)
 		}
 		// module_class / module_member must equal the class/member parsed from the frozen key.
-		if e.ModuleClass != d.keyClass {
+		if !freehandModuleNameOf(e.ModuleClass, d.keyClass) {
 			return "", fmt.Errorf("replacement_abi entry %s module_class %q != frozen key class %q", e.BaseIdentity, e.ModuleClass, d.keyClass)
 		}
 		// kind shape must be internally consistent: `function` ⟺ empty class.
@@ -1450,10 +1540,19 @@ func parseAndValidateModuleManifest(manifestBytes []byte, diffChanged []map[stri
 			return "", fmt.Errorf("replacement_abi entry %s has kind %q but frozen kind %q is built by the VM as %s",
 				e.BaseIdentity, e.Kind, d.keyKind, exp.kindList())
 		}
-		if e.ModuleMember != exp.vmName {
+		wantMember := exp.vmName
+		if rest, ok := strings.CutPrefix(wantMember, d.keyClass+"."); ok && d.keyClass != "" {
+			wantMember = e.ModuleClass + "." + rest // (a constructor is named after its class)
+		}
+		if e.ModuleMember != wantMember && !(e.ModuleClass == "" && freehandModuleNameOf(e.ModuleMember, wantMember)) {
 			return "", fmt.Errorf("replacement_abi entry %s module_member %q != the VM name %q for frozen kind %q",
 				e.BaseIdentity, e.ModuleMember, exp.vmName, d.keyKind)
 		}
+		target := e.ModuleLibrary + "::" + e.ModuleClass + "::" + e.ModuleMember
+		if other, taken := seenTarget[target]; taken {
+			return "", fmt.Errorf("replacement_abi entries %s and %s both run the module's %s", other, e.BaseIdentity, target)
+		}
+		seenTarget[target] = e.BaseIdentity
 		_, baseClass, baseVMName, err := splitIdentity(e.BaseIdentity)
 		if err != nil {
 			return "", fmt.Errorf("replacement_abi entry: %w", err)
@@ -1468,9 +1567,21 @@ func parseAndValidateModuleManifest(manifestBytes []byte, diffChanged []map[stri
 				e.BaseIdentity, baseVMName, d.keyKind, exp.vmName)
 		}
 	}
-	// Every swap the plan named is in the module (the module builder computes the same set).
-	if swapsSeen != len(freehandR12.Swaps) {
-		return "", fmt.Errorf("the module swaps %d framework function(s) but the R12 plan named %d", swapsSeen, len(freehandR12.Swaps))
+	// Every swap the plan named is in the module (the module builder computes the same set). One that is also a
+	// changed declaration (a static's initializer running a changed constructor) is delivered as that change.
+	swapsWanted := 0
+	for line := range freehandR12.Swaps {
+		if !changedIDs[line] {
+			swapsWanted++
+		}
+	}
+	if swapsSeen != swapsWanted {
+		return "", fmt.Errorf("the module swaps %d framework function(s) but the R12 plan named %d", swapsSeen, swapsWanted)
+	}
+	for line, of := range forwarders {
+		if !seenLine[of] {
+			return "", fmt.Errorf("replacement_abi entry %s forwards to %s, which the module does not replace", line, of)
+		}
 	}
 	// No missing: every changed decl must have exactly one entry (bijection completeness).
 	for _, d := range decls {
@@ -1901,26 +2012,38 @@ func runPatchIOSEngineFreehand(head, passthrough []string, projectDir string) er
 	}
 	toolchain, _ := flagValue(head, "toolchain")
 	if strings.TrimSpace(toolchain) == "" {
-		return errors.New("`soroq patch ios --engine` (freehand) requires --toolchain <version> (the cached iOS toolchain that provides dart2bytecode + the flutter compile interface)")
+		return errors.New("`soroq patch ios --engine` (freehand) needs the toolchain that built this app version, and no single installed one matches it: install it with `soroq toolchain install <version>`, or pass --toolchain <version>")
 	}
 	if _, _, err := installFreehandAnalyzer(flutterRoot); err != nil {
 		return fmt.Errorf("install freehand analyzer: %w", err)
 	}
-	plan, err := computeFreehandPatchPlan(projectDir, flutterRoot, freehandBuildFlavor(passthrough),
-		freehandPlanOptions{toolchain: toolchain, passthrough: passthrough})
-	if err != nil {
-		if err == errFreehandNoOp {
-			fmt.Fprintln(os.Stdout, "freehand: no patchable change detected — nothing to patch (clean no-op).")
-			return nil
+	var (
+		plan   *FreehandPatchPlan
+		relDir string
+	)
+	planOpts := freehandPlanOptions{toolchain: toolchain, passthrough: passthrough}
+	for attempt := 1; ; attempt++ {
+		plan, err = computeFreehandPatchPlan(projectDir, flutterRoot, freehandBuildFlavor(passthrough), planOpts)
+		if err != nil {
+			if err == errFreehandNoOp {
+				fmt.Fprintln(os.Stdout, "freehand: no patchable change detected — nothing to patch (clean no-op).")
+				return nil
+			}
+			return err
 		}
-		return err
+		relDir, err = generateAndPersistFreehandModule(projectDir, flutterRoot, toolchain, plan)
+		if err == nil {
+			break
+		}
+		plan.cleanup()
+		var again *errFreehandR12Replan
+		if !errors.As(err, &again) || attempt > freehandMaxReplans {
+			return err
+		}
+		planOpts.r12Copied = again.copied
+		fmt.Fprintf(os.Stdout, "framework ripple (R12): planning the patch again with %d class(es) the module copies\n", len(again.copied))
 	}
 	defer plan.cleanup()
-
-	relDir, err := generateAndPersistFreehandModule(projectDir, flutterRoot, toolchain, plan)
-	if err != nil {
-		return err
-	}
 	fmt.Fprintf(os.Stdout, "freehand patch module generated -> %s\n", relDir)
 	fmt.Fprintf(os.Stdout, "  runtime_id:              %s\n", plan.RuntimeID)
 	fmt.Fprintf(os.Stdout, "  changed patchable (%d):  %s\n", len(plan.ChangedPatchable), strings.Join(plan.ChangedPatchable, ", "))
@@ -2094,7 +2217,7 @@ func generateAndPersistFreehandModule(projectDir, flutterRoot, toolchain string,
 		"--out", synthOut,
 	}
 	synthArgs = withFieldReadFallback(synthArgs)
-	synthArgs = withFreehandR12(synthArgs)
+	synthArgs = withFreehandTargetOS(withFreehandR12(synthArgs))
 	if plan.capabilityMapPath != "" {
 		synthArgs = append(synthArgs, "--capability-map", plan.capabilityMapPath)
 	}
@@ -2135,7 +2258,8 @@ func generateAndPersistFreehandModule(projectDir, flutterRoot, toolchain string,
 			kernelReceiptPath = rp
 			synthArgs = append(synthArgs, "--soroq-base-obfuscation-map", mapPath,
 				"--soroq-base-obfuscation-map-sha256", plan.obfuscation.MapSHA256,
-				"--soroq-translation-receipt", rp)
+				"--soroq-translation-receipt", rp,
+				"--soroq-base-source-names") // enforced by requireObfuscatedBaseSourceNames
 		}
 	}
 	// Packages NEW in this patch must be carried by value, not imported: the installed base has no such
@@ -2155,6 +2279,9 @@ func generateAndPersistFreehandModule(projectDir, flutterRoot, toolchain string,
 		}
 	}
 	if synthErr != nil {
+		if err := freehandR12ReplanRequest(synthOut); err != nil {
+			return "", err
+		}
 		return "", fmt.Errorf("freehand module synthesis failed: %w\n%s", synthErr, string(synthLog))
 	}
 	moduleSrc := filepath.Join(synthOut, "soroq_freehand_module.dart")
@@ -2174,8 +2301,10 @@ func generateAndPersistFreehandModule(projectDir, flutterRoot, toolchain string,
 			Path   string `json:"path"`
 			SHA256 string `json:"sha256"`
 		} `json:"module_source_tree"`
-		CarriedLibraries []freehandCarriedLibrary `json:"carried_libraries"`
-		R12CopiedClasses []string                 `json:"r12_copied_classes"`
+		CarriedLibraries []freehandCarriedLibrary   `json:"carried_libraries"`
+		R12CopiedClasses []string                   `json:"r12_copied_classes"`
+		R12UnusedSwaps   []string                   `json:"r12_unused_swaps"`
+		ReplacementABI   []freehandReplacementEntry `json:"replacement_abi"`
 	}
 	if err := json.Unmarshal(synthManifestBytes, &synthManifest); err != nil {
 		return "", err
@@ -2189,6 +2318,9 @@ func generateAndPersistFreehandModule(projectDir, flutterRoot, toolchain string,
 		if err := freehandR12.Replan(synthManifest.R12CopiedClasses); err != nil {
 			return "", fmt.Errorf("freehand patch refused — the R12 plan with the classes the module copies: %w", err)
 		}
+	}
+	if err := dropFreehandR12UnusedSwaps(synthManifest.R12UnusedSwaps); err != nil {
+		return "", err
 	}
 	// Bind the validated dependency descriptor into the durable ABI manifest. This is done HERE rather
 	// than inside the analyzer deliberately: the binding must not depend on which analyzer snapshot is
@@ -2249,6 +2381,9 @@ func generateAndPersistFreehandModule(projectDir, flutterRoot, toolchain string,
 	}
 	if kernelModule {
 		if err := verifyFreehandKernelModule(synthOut, synthManifestBytes, graphDigest); err != nil {
+			return "", err
+		}
+		if err := assertFreehandRedirectsPatchable(plan.relDir, synthManifest.ReplacementABI); err != nil {
 			return "", err
 		}
 	} else {
@@ -2907,4 +3042,15 @@ func keepSynthInputs(dart string, args []string) {
 		out[i] = dst
 	}
 	_ = os.WriteFile(filepath.Join(dir, "args.txt"), []byte(strings.Join(out, "\n")+"\n"), 0o644)
+}
+
+// freehandModuleNameOf reports whether name is what the module calls its copy of the declaration want: the same name, or,
+// when the module holds another declaration of that name (two libraries' private _Header), want$c<number>.
+func freehandModuleNameOf(name, want string) bool {
+	rest, ok := strings.CutPrefix(name, want)
+	if !ok || rest == "" {
+		return ok
+	}
+	digits, ok := strings.CutPrefix(rest, "$c")
+	return ok && want != "" && digits != "" && strings.Trim(digits, "0123456789") == ""
 }

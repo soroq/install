@@ -14,7 +14,6 @@ package main
 
 import (
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -88,8 +87,7 @@ func assertAndroidDependencyDeliverable(projectDir, baseArtifact, candidateArtif
 // runtime graph MUST resolve; if it has not, there is no dependency metadata to read and the artifact
 // comparison alone governs.
 func projectIsPubResolved(projectDir string) bool {
-	return fileExists(filepath.Join(projectDir, "pubspec.lock")) &&
-		fileExists(filepath.Join(projectDir, ".dart_tool", "package_config.json"))
+	return fileExists(depgraph.LockPath(projectDir)) && fileExists(depgraph.ConfigPath(projectDir))
 }
 
 // ineligibleRuntimePackages names the candidate's runtime packages that are NOT code-only deliverable,

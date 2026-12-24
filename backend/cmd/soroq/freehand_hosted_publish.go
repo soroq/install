@@ -189,13 +189,15 @@ func postJSONOperator(url string, creds operatorCredentials, body any) (domain.P
 
 // uploadEngineBundleOperator PUTs/POSTs the raw zip bundle with operator auth.
 func uploadEngineBundleOperator(url string, creds operatorCredentials, zipBytes []byte) error {
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(zipBytes))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/zip")
-	applyCredentialsHeaders(req, creds)
-	resp, err := freehandControlPlaneClient.Do(req)
+	resp, err := doUploadWithRetry(freehandControlPlaneClient, "patch bundle", func() (*http.Request, error) {
+		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(zipBytes))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/zip")
+		applyCredentialsHeaders(req, creds)
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}

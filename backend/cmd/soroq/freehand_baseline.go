@@ -145,6 +145,9 @@ type FreehandBaselineMeta struct {
 	// that was not obfuscated. Absence is read as "not obfuscated", never as permission: a patch
 	// against a base with no binding is compiled and bound exactly as it was before this existed.
 	Obfuscation *FreehandObfuscationBinding `json:"obfuscation,omitempty"`
+	// ObfuscatedNamesResolved: this obfuscated base's renamed functions are patchable, and its build records
+	// carry source names (freehand_source_names.go). Absent for a plain base and for an older obfuscated one.
+	ObfuscatedNamesResolved bool `json:"obfuscated_names_resolved,omitempty"`
 	// ColdStartOrdering is the cold-start ordering baked into this base's generated bootstrap, DERIVED at
 	// persist time from the bootstrap the base was compiled from. "activate-before-main" means a retained
 	// patch is live before developer main() runs (every object, static and initializer is patched code,
@@ -152,6 +155,10 @@ type FreehandBaselineMeta struct {
 	// the retained patch activates after the first rasterized frame, so objects created before that keep
 	// base code. A patch plan reads this to know which semantics the device will give it.
 	ColdStartOrdering string `json:"cold_start_ordering,omitempty"`
+	// BootstrapMainCall is how this base's generated bootstrap calls the app's main(), derived like
+	// ColdStartOrdering. "variable": through freehandBootstrapMainVariable, so a patch can replace main().
+	// Absent: directly. A patch regenerates the same bootstrap.
+	BootstrapMainCall string `json:"bootstrap_main_call,omitempty"`
 }
 
 const freehandOrderingActivateBeforeMain = "activate-before-main"
@@ -162,6 +169,16 @@ func deriveFreehandColdStartOrdering(projectDir string) string {
 	raw, err := os.ReadFile(filepath.Join(projectDir, freehandBootstrapRelPath))
 	if err == nil && strings.Contains(string(raw), "await soroqRunAppAfterRestoreActivation(") {
 		return freehandOrderingActivateBeforeMain
+	}
+	return ""
+}
+
+const freehandMainCallVariable = "variable"
+
+func deriveFreehandBootstrapMainCall(projectDir string) string {
+	raw, err := os.ReadFile(filepath.Join(projectDir, freehandBootstrapRelPath))
+	if err == nil && strings.Contains(string(raw), freehandBootstrapMainVariable) {
+		return freehandMainCallVariable
 	}
 	return ""
 }
@@ -1254,6 +1271,7 @@ func persistFreehandBaselineWithDependencyMap(projectDir string, meta FreehandBa
 	}
 	meta.RedirectCapabilities = capabilities
 	meta.ColdStartOrdering = deriveFreehandColdStartOrdering(projectDir)
+	meta.BootstrapMainCall = deriveFreehandBootstrapMainCall(projectDir)
 
 	// THE DEPENDENCY MAP must agree with the capability that was just derived, in both directions: an
 	// engine that inlines patchable code with the flag must leave its record, and a record from an engine

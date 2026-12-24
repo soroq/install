@@ -58,8 +58,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-
-	"soroq/backend/internal/depgraph"
 )
 
 const freehandContractSchemaV2 = "soroq.freehand.base_contract.v2"
@@ -858,24 +856,6 @@ func iosToolchainPlatformDill(toolchain string) (string, error) {
 	return "", fmt.Errorf("no flutter_patched_sdk platform_strong.dill in toolchain %s", bundle)
 }
 
-// buildDartDefines extracts --dart-define values from Flutter passthrough so the usage kernel sees the
-// same environment constants. (A mismatch can only make the usage set differ, and a missed use is a
-// refusal at patch time, never a crash; this is fidelity, not safety.)
-func buildDartDefines(passthrough []string) []string {
-	var out []string
-	for i := 0; i < len(passthrough); i++ {
-		a := passthrough[i]
-		switch {
-		case strings.HasPrefix(a, "--dart-define="):
-			out = append(out, strings.TrimPrefix(a, "--dart-define="))
-		case a == "--dart-define" && i+1 < len(passthrough):
-			out = append(out, passthrough[i+1])
-			i++
-		}
-	}
-	return out
-}
-
 // compileInterfaceUsageKernel compiles a NON-AOT kernel of the build entrypoint against the toolchain
 // platform with the frontend's gen_kernel. Nothing is tree-shaken, so every use the base code makes is
 // visible.
@@ -895,15 +875,22 @@ func compileInterfaceUsageKernel(projectDir, flutterRoot, toolchain, entryRel st
 	if !filepath.IsAbs(entry) {
 		entry = filepath.Join(projectDir, entryRel)
 	}
-	args := []string{
+	mode, err := iosToolchainDartMode(toolchain)
+	if err != nil {
+		return err
+	}
+	modeDefines, err := dartModeDefines(mode)
+	if err != nil {
+		return err
+	}
+	args := append([]string{
 		"--disable-dart-dev", genKernel,
 		"--target", "flutter",
 		"--platform", platform,
 		"--packages", filepath.Join(projectDir, ".dart_tool", "package_config.json"),
 		"--no-aot", "--no-embed-sources",
-		"-Ddart.vm.profile=true", "-Ddart.vm.product=false",
 		"--output", outPath,
-	}
+	}, modeDefines...)
 	for _, d := range defines {
 		args = append(args, "-D"+d)
 	}
@@ -958,7 +945,13 @@ func upgradeFreehandBaseContractToScoped(projectDir, flutterRoot, toolchain, ins
 	}
 	defer os.RemoveAll(tmp)
 	dill := filepath.Join(tmp, "usage.dill")
-	defines := append(flavorDartDefines(freehandBuildFlavor(passthrough)), buildDartDefines(passthrough)...)
+	// (The environment constants the build will have: a mismatch can only make the usage set differ, and a missed
+	// use is a refusal at patch time, never a crash.)
+	defines, _, err := passthroughDartDefines(absDir, passthrough)
+	if err != nil {
+		return zero, false, err
+	}
+	defines = withFlavorDefine(defines, freehandBuildFlavor(passthrough))
 	if err := compileInterfaceUsageKernel(absDir, flutterRoot, toolchain, entryRel, defines, dill); err != nil {
 		return zero, false, err
 	}
@@ -1053,7 +1046,7 @@ func flutterPinnedScopedPackages(projectDir, flutterRoot string) ([]string, erro
 		return nil, fmt.Errorf("read the Flutter SDK's own pubspec to find its pinned packages: %w", err)
 	}
 	pinned := parseExactPinnedDependencies(string(raw))
-	g, err := depgraph.Resolve(projectDir)
+	g, err := resolveProjectGraph(projectDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve the application's direct dependencies: %w", err)
 	}

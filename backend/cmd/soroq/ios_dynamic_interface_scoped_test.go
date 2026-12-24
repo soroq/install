@@ -322,13 +322,6 @@ func TestScopedContract_ConsumersAreAppAndEligibleDepsOnly(t *testing.T) {
 	}
 }
 
-func TestScopedContract_DartDefinesFromPassthrough(t *testing.T) {
-	got := buildDartDefines([]string{"--no-codesign", "--dart-define=A=1", "--dart-define", "B=2", "--obfuscate"})
-	if strings.Join(got, ";") != "A=1;B=2" {
-		t.Fatalf("defines = %v", got)
-	}
-}
-
 // yamlSection returns the body of a top-level section (up to the next unindented line).
 func yamlSection(t *testing.T, y, name string) string {
 	t.Helper()

@@ -231,6 +231,8 @@ func sortedCopy(xs []string) []string {
 type freehandDependencyMapCapture struct {
 	Canonical []byte
 	Edges     int
+	// SourceNames: the build was obfuscated and its records were translated back to source names.
+	SourceNames bool
 	// CodeFingerprints is the canonical soroq_code_fingerprints.tsv from the same gen_snapshot run, or nil
 	// when the engine does not declare soroq_code_fingerprints_v1.
 	CodeFingerprints []byte
@@ -1005,6 +1007,43 @@ func assertNoClassLayoutChange(base, candidate []freehandKernelSymbol, receivers
 		strings.Join(receivers, ", "), strings.Join(moved, "\n  - "))
 }
 
+// assertReceiverLayoutsUnchanged is that rule for the classes the receivers are of, when the analyzer says which
+// classes moved (its shapes follow app superclasses, so a field added to a parent counts for the child). A patch that
+// changes the fields of some other class is no reason to refuse: get_it 9 replaced by 8 moved eight classes, none of
+// them one an added caller ran on. A report without the list is held to every class.
+func assertReceiverLayoutsUnchanged(rep *FreehandDiffReport, base, candidate []freehandKernelSymbol, receivers []string) error {
+	if rep.LayoutChangedClasses == nil {
+		return assertNoClassLayoutChange(base, candidate, receivers)
+	}
+	moved := map[string]bool{}
+	for _, k := range rep.LayoutChangedClasses {
+		moved[k] = true
+	}
+	var on []string
+	for _, r := range receivers {
+		if moved[freehandCallerClassKey(r)] {
+			on = append(on, r)
+		}
+	}
+	if len(on) == 0 {
+		return nil
+	}
+	return assertNoClassLayoutChange(base, candidate, on)
+}
+
+// freehandCopiedCodeRefusal is the refusal of a patch whose changed code the base's compiler copied where msgs say.
+func freehandCopiedCodeRefusal(rep *FreehandDiffReport, msgs []string) error {
+	tried := ""
+	if rep.DependencyMapAbsorbersUndeliverable != "" {
+		tried = "  Delivering those copies with the patch was tried and is not possible: " + rep.DependencyMapAbsorbersUndeliverable + "\n"
+	}
+	return fmt.Errorf("the base's compiler copied changed code into code a patch cannot replace (dependency map):\n  - %s\n%s"+
+		"  A patch can change a function only where the base calls it; these copies stay as the base compiled them. "+
+		"Keep the listed changed function(s) as the base has them and put the new behaviour in code a patch can replace, "+
+		"or deliver this change with a store release",
+		strings.Join(dedupeStrings(msgs), "\n  - "), tried)
+}
+
 // expandFreehandChangedSetOverDependencyMap is the patch-side hook. It runs right after the diff and
 // BEFORE every gate, so the private-identity gate, the redirect-capability gate, the fold check, module
 // synthesis, the ABI bijection check and interface validation all see one consistent changed set.
@@ -1054,21 +1093,24 @@ func expandFreehandChangedSetOverDependencyMap(base *FreehandBaselineMeta, relDi
 		}
 	}
 	added, refusals, inReplaced := freehandDependencyClosure(edges, changed, replacedClasses, delivered)
+	// The R12 plan, which follows, also replaces code that is not the app's (a function handed to Isolate.run, copied into
+	// dart:isolate's runner): what it replaces is settled there, and what it does not is refused then
+	// (assertFreehandR12Replaces).
+	if freehandR12.CallGraphPath != "" && freehandR12.EntrySwap {
+		reasons := loadBaseExclusionReasons(relDir)
+		for _, r := range refusals {
+			freehandR12.Awaited = append(freehandR12.Awaited, freehandR12Awaited{
+				Caller: freehandUnmangledIdentity(r.Caller), Refusal: r.message(reasons[freehandUnmangledIdentity(r.Caller)])})
+		}
+		refusals = nil
+	}
 	if len(refusals) > 0 {
 		reasons := loadBaseExclusionReasons(relDir)
 		msgs := make([]string, 0, len(refusals))
 		for _, r := range refusals {
 			msgs = append(msgs, r.message(reasons[freehandUnmangledIdentity(r.Caller)]))
 		}
-		tried := ""
-		if rep.DependencyMapAbsorbersUndeliverable != "" {
-			tried = "  Delivering those copies with the patch was tried and is not possible: " + rep.DependencyMapAbsorbersUndeliverable + "\n"
-		}
-		return nil, fmt.Errorf("the base's compiler copied changed code into code a patch cannot replace (dependency map):\n  - %s\n%s"+
-			"  A patch can change a function only where the base calls it; these copies stay as the base compiled them. "+
-			"Keep the listed changed function(s) as the base has them and put the new behaviour in code a patch can replace, "+
-			"or deliver this change with a store release",
-			strings.Join(dedupeStrings(msgs), "\n  - "), tried)
+		return nil, freehandCopiedCodeRefusal(rep, msgs)
 	}
 	if len(inReplaced) > 0 {
 		fmt.Fprintf(os.Stdout, "dependency map: %d private member(s) that absorbed changed code are delivered by this patch "+
@@ -1097,11 +1139,46 @@ func expandFreehandChangedSetOverDependencyMap(base *FreehandBaselineMeta, relDi
 	if err != nil {
 		return nil, err
 	}
-	existingKeys := map[string]bool{}
-	for _, c := range append(append([]map[string]any(nil), rep.Changed...), rep.NewCodeClosure...) {
+	existingKeys, newCode := map[string]bool{}, map[string]bool{}
+	for _, c := range rep.Changed {
 		if k, ok := c["key"].(string); ok {
 			existingKeys[k] = true
 		}
+	}
+	for _, c := range rep.NewCodeClosure {
+		if k, ok := c["key"].(string); ok {
+			newCode[k] = true
+		}
+	}
+	// An absorber whose own signature the patch changes (rxdart's `debounce` between two versions of the package) is
+	// already delivered: the diff carries it as new code and patches every caller of the base's, so there is nothing
+	// left to redirect. What absorbed it in turn is stale whatever its machine code looks like.
+	// So is a member of a class the module replaces whole because its fields moved: every construction site builds the
+	// module's class, and the new body fits no base object.
+	movedLayout := map[string]bool{}
+	for _, k := range rep.LayoutChangedClasses {
+		movedLayout[k] = true
+	}
+	covered := map[string]bool{}
+	kept := added[:0]
+	for _, a := range added {
+		if r, ok := resolved[a.Identity]; ok && newCode[r.Key] {
+			covered[a.Identity] = true
+			continue
+		}
+		if k := freehandCallerClassKey(a.Identity); replacedClasses[k] && movedLayout[k] {
+			covered[a.Identity] = true
+			continue
+		}
+		kept = append(kept, a)
+	}
+	added = kept
+	if len(added) == 0 {
+		return nil, nil
+	}
+	ids = ids[:0]
+	for _, a := range added {
+		ids = append(ids, a.Identity)
 	}
 	for i := range added {
 		r, ok := resolved[added[i].Identity]
@@ -1131,7 +1208,7 @@ func expandFreehandChangedSetOverDependencyMap(base *FreehandBaselineMeta, relDi
 		if err != nil {
 			return nil, err
 		}
-		if err := assertNoClassLayoutChange(baseSymbols, candSymbols, receivers); err != nil {
+		if err := assertReceiverLayoutsUnchanged(rep, baseSymbols, candSymbols, receivers); err != nil {
 			return nil, err
 		}
 	}
@@ -1145,6 +1222,9 @@ func expandFreehandChangedSetOverDependencyMap(base *FreehandBaselineMeta, relDi
 				forced[ml] = true
 			}
 		}
+	}
+	for id := range covered {
+		forced[id] = true
 	}
 	for grew := true; grew; {
 		grew = false
@@ -1236,6 +1316,11 @@ func rewriteFreehandDiffJSON(path string, rep *FreehandDiffReport) error {
 	}
 	if err := set("counts", rep.Counts); err != nil {
 		return err
+	}
+	if len(rep.R12NotRedirectable) > 0 {
+		if err := set("r12NotRedirectable", rep.R12NotRedirectable); err != nil {
+			return err
+		}
 	}
 	out, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

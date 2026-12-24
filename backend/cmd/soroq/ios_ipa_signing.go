@@ -532,7 +532,7 @@ func buildSignedIOSIPA(appPath string, plan *iosSigningPlan, outPath string, req
 	}
 	writeEntitlements := func(bundleID string, p *iosProvisioningProfile) (string, error) {
 		path := filepath.Join(entDir, bundleID+".plist")
-		return path, os.WriteFile(path, encodeXMLPlist(p.entitlementsFor(bundleID)), 0o644)
+		return path, os.WriteFile(path, marshalXMLPlist(p.entitlementsFor(bundleID)), 0o644)
 	}
 	embedProfile := func(bundle string, p *iosProvisioningProfile) error {
 		return copyFileContents(p.Path, filepath.Join(bundle, "embedded.mobileprovision"))
@@ -927,7 +927,7 @@ func decodePlistValue(dec *xml.Decoder, se xml.StartElement) (any, error) {
 	return nil, fmt.Errorf("unsupported plist element <%s>", se.Name.Local)
 }
 
-func encodeXMLPlist(v any) []byte {
+func marshalXMLPlist(v any) []byte {
 	var b bytes.Buffer
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
 	b.WriteString(`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">` + "\n")

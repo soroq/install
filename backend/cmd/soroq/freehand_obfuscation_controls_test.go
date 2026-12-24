@@ -590,3 +590,118 @@ func TestControlControllerReadsTheRuntimeProjectionKeys(t *testing.T) {
 		t.Fatal("hex validation is not discriminating")
 	}
 }
+
+// A constructor is `Class.name` in the ABI and never written whole by the compiler: the VM joins the two halves.
+func TestReplacementABIJoinsCompositeNames(t *testing.T) {
+	receipt := controlReceipt(strings.Repeat("d", 64))
+	entry := func(member string) []freehandReplacementEntry {
+		return []freehandReplacementEntry{{
+			BaseIdentity: "package:app/main.dart::Counter::" + member, StableIdentity: "v1|k",
+			ModuleLibrary: "soroq-freehand:///m", ModuleClass: "Counter", ModuleMember: member, Kind: "constructor",
+		}}
+	}
+	for member, want := range map[string]string{"Counter.": "Qx.", "Counter.bump": "Qx.yqc", "init:bump": "init:yqc", "dyn:bump": "dyn:yqc"} {
+		got, err := translateReplacementABI(entry(member), receipt, "")
+		if err != nil {
+			t.Fatalf("%s: %v", member, err)
+		}
+		if got[0].RuntimeBaseIdentity != "package:app/main.dart::Qx::"+want || got[0].RuntimeModuleMember != want {
+			t.Fatalf("%s translated to %q / %q, want %q", member, got[0].RuntimeBaseIdentity, got[0].RuntimeModuleMember, want)
+		}
+	}
+	for _, absent := range []string{"Counter.absent", "dyn:absent"} {
+		if _, err := translateReplacementABI(entry(absent), receipt, ""); err == nil {
+			t.Fatalf("%s, which the receipt does not list, was accepted", absent)
+		}
+	}
+}
+
+// The module's copy of a library's private member is filed in the receipt under that library, not the module.
+func TestReplacementABIResolvesCopiedPrivateMembers(t *testing.T) {
+	receipt := controlReceipt(strings.Repeat("d", 64))
+	receipt.Identities = append(receipt.Identities, FreehandTranslationIdentity{
+		Context: freehandTranslationContextMember, Library: "dart:core",
+		Original: "_objectNoSuchMethod", Runtime: "_aB", Origin: freehandTranslationOriginBase,
+	})
+	got, err := translateReplacementABI([]freehandReplacementEntry{{
+		BaseIdentity: "dart:core::::_objectNoSuchMethod", StableIdentity: "r12|swap|k",
+		ModuleLibrary: "soroq-freehand:///m", ModuleMember: "_objectNoSuchMethod", Kind: "swap:function",
+	}}, receipt, "soroq-freehand:///m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0].RuntimeBaseIdentity != "dart:core::::_aB" || got[0].RuntimeModuleMember != "_aB" {
+		t.Fatalf("translated to %q / %q", got[0].RuntimeBaseIdentity, got[0].RuntimeModuleMember)
+	}
+}
+
+// An enum's `_enumToString` is a name private to dart:core in every library: the module's copy of an app's enum is filed
+// under neither the module nor the app.
+func TestReplacementABIResolvesNamesPrivateToAThirdLibrary(t *testing.T) {
+	entries := []freehandReplacementEntry{{
+		BaseIdentity: "package:app/a.dart::_DragState::_enumToString", StableIdentity: "r12|swap|k",
+		ModuleLibrary: "soroq-freehand:///m", ModuleClass: "_DragState$c23", ModuleMember: "_enumToString", Kind: "swap:method",
+	}}
+	receipt := controlReceipt(strings.Repeat("d", 64))
+	file := func(library, class, runtimeClass, member, runtime string) {
+		receipt.Identities = append(receipt.Identities, FreehandTranslationIdentity{
+			Context: freehandTranslationContextMember, Library: library, EnclosingOriginal: class, EnclosingRuntime: runtimeClass,
+			Original: member, Runtime: runtime, Origin: freehandTranslationOriginBase,
+		})
+	}
+	file("package:app/a.dart", "_DragState", "xy", "_enumToString", "_aB")
+	file("soroq-freehand:///m", "_DragState$c23", "zz", "index", "index")
+	if _, err := translateReplacementABI(entries, receipt, "soroq-freehand:///m"); err == nil {
+		t.Fatal("a member the receipt files under no library was accepted")
+	}
+	file("dart:core", "_DragState$c23", "zz", "_enumToString", "_aB")
+	got, err := translateReplacementABI(entries, receipt, "soroq-freehand:///m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0].RuntimeModuleClass != "zz" || got[0].RuntimeModuleMember != "_aB" {
+		t.Fatalf("translated to %q.%q", got[0].RuntimeModuleClass, got[0].RuntimeModuleMember)
+	}
+	file("dart:async", "_DragState$c23", "zz", "_enumToString", "_cD") // (two names for one: never guessed)
+	if _, err := translateReplacementABI(entries, receipt, "soroq-freehand:///m"); err == nil {
+		t.Fatal("an ambiguous private name was guessed")
+	}
+}
+
+// What the controller asks of an entry (engine_lane_ota.dart, _flatSpecsFromAbi): every field it reads is a string that is
+// there, and only a class may be empty -- a top-level declaration's is.
+func TestTheDeviceAcceptsATopLevelDeclarationsProjection(t *testing.T) {
+	for name, c := range map[string]struct {
+		entry freehandDeviceABIEntry
+		reads []string
+	}{
+		"obfuscated": {freehandDeviceABIEntry{BaseIdentity: "package:app/main.dart::::main", StableIdentity: "s", ModuleLibrary: "soroq-freehand:///m",
+			ModuleMember: "main", Kind: "function", RuntimeBaseIdentity: "package:app/main.dart::::main", RuntimeModuleMember: "main"},
+			[]string{"runtime_base_identity", "module_library", "runtime_module_class", "runtime_module_member", "kind"}},
+		"plain": {freehandDeviceABIEntry{BaseIdentity: "package:app/main.dart::::main", StableIdentity: "s", ModuleLibrary: "soroq-freehand:///m",
+			ModuleMember: "main", Kind: "function"},
+			[]string{"base_identity", "module_library", "module_class", "module_member", "kind"}},
+	} {
+		raw, err := json.Marshal([]freehandDeviceABIEntry{c.entry})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []map[string]any
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range c.reads {
+			v, ok := got[0][key].(string)
+			if !ok || (v == "" && !strings.HasSuffix(key, "module_class")) {
+				t.Errorf("%s: the controller refuses %s = %v in %s", name, key, got[0][key], raw)
+			}
+		}
+		if _, there := got[0]["runtime_module_class"]; there != (name == "obfuscated") {
+			t.Errorf("%s: runtime_module_class present: %v", name, there)
+		}
+		var back []freehandDeviceABIEntry
+		if err := json.Unmarshal(raw, &back); err != nil || back[0] != c.entry {
+			t.Errorf("%s: read back as %+v, %v", name, back, err)
+		}
+	}
+}

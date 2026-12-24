@@ -30,6 +30,8 @@ package main
 
 import (
 	"bytes"
+	"debug/macho"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -89,6 +91,16 @@ func iosToolchainEngineMode(iosBundleDir string) (buildMode string, tier string,
 		return "", "", errors.New("the toolchain's engine.json declares no build_mode; refusing to guess which mode to build in")
 	}
 	return buildMode, tier, nil
+}
+
+// iosToolchainDartMode is the build mode apps are compiled in with an installed toolchain.
+func iosToolchainDartMode(toolchain string) (string, error) {
+	dir, err := iosCachedToolchainBundleDir(toolchain)
+	if err != nil {
+		return "", err
+	}
+	mode, _, err := iosToolchainEngineMode(dir)
+	return mode, err
 }
 
 // iosFlutterBuildModeFlag maps the ENGINE's build mode onto the flag the app build must use.
@@ -201,6 +213,13 @@ func completeIOSLocalEngineLayout(iosBundleDir, flutterBin string) error {
 		}
 		return nil
 	}
+	// The layout is shared by every project on this machine: one build prepares it at a time, and a build already
+	// using it only ever sees complete files (copyFileContents renames), never the stock engine.
+	unlock, err := acquireProjectBuildLock(iosBundleDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if err := materializeIOSLocalEngineLayout(iosBundleDir); err != nil {
 		return err
 	}
@@ -223,12 +242,13 @@ func completeIOSLocalEngineLayout(iosBundleDir, flutterBin string) error {
 		return fmt.Errorf("stock precached Flutter.xcframework missing at %s (run the Soroq frontend's `flutter precache --ios` once): %w", stockIOSXcframework, err)
 	}
 	xcframeworkDst := filepath.Join(targetOut, "Flutter.xcframework")
-	if err := copyDirTree(stockIOSXcframework, xcframeworkDst); err != nil {
+	engineRel := filepath.Join("ios-arm64", "Flutter.framework", "Flutter")
+	if err := copyDirTree(stockIOSXcframework, xcframeworkDst, engineRel); err != nil {
 		return fmt.Errorf("copy stock Flutter.xcframework shell: %w", err)
 	}
 	soroqFrameworkBinary := filepath.Join(targetOut, "Flutter.framework", "Flutter")
-	deviceFrameworkBinary := filepath.Join(xcframeworkDst, "ios-arm64", "Flutter.framework", "Flutter")
-	if _, err := os.Stat(deviceFrameworkBinary); err != nil {
+	deviceFrameworkBinary := filepath.Join(xcframeworkDst, engineRel)
+	if _, err := os.Stat(filepath.Join(stockIOSXcframework, engineRel)); err != nil {
 		return fmt.Errorf("stock Flutter.xcframework has no ios-arm64/Flutter.framework/Flutter to overlay: %w", err)
 	}
 	if err := overwriteFileContents(soroqFrameworkBinary, deviceFrameworkBinary); err != nil {
@@ -356,18 +376,14 @@ func overwriteFileContents(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	// Remove any existing dst (it may be a hardlink/symlink into the cache) before writing fresh bytes.
-	if _, err := os.Lstat(dst); err == nil {
-		if err := os.Remove(dst); err != nil {
-			return err
-		}
-	}
+	// (An existing dst may be a hardlink/symlink into the cache: copyFileContents renames a new file over it.)
 	return copyFileContents(src, dst)
 }
 
 // copyDirTree recursively copies srcDir into dstDir with real byte copies (never hardlinks/symlinks into
-// the source), preserving perms. Symlinks in the source are dereferenced (their target content copied).
-func copyDirTree(srcDir, dstDir string) error {
+// the source), preserving perms. Symlinks in the source are dereferenced (their target content copied). Files named
+// in skip (relative to srcDir) are left to the caller.
+func copyDirTree(srcDir, dstDir string, skip ...string) error {
 	return filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -379,6 +395,11 @@ func copyDirTree(srcDir, dstDir string) error {
 		dst := filepath.Join(dstDir, rel)
 		if info.IsDir() {
 			return os.MkdirAll(dst, 0o755)
+		}
+		for _, s := range skip {
+			if rel == s {
+				return nil
+			}
 		}
 		// copyFileContents opens the source with os.Open (follows symlinks) and writes dst with the
 		// source's perms, so a symlink entry is dereferenced to real bytes in the copy.
@@ -428,6 +449,52 @@ func assertSoroqIOSFrameworkInLayout(iosBundleDir string) error {
 		}
 	}
 	return nil
+}
+
+// assertIOSAppEngineIsToolchains fails unless the app embeds the very engine build the selected toolchain ships, and
+// returns its build id. That it is SOME Soroq engine is not enough: an engine left over from an earlier toolchain in
+// the build folder would ship under the new toolchain's name, and every patch would be made for another engine. Code
+// signing changes the file, so the Mach-O build id (LC_UUID) is compared. A toolchain whose engine has none is accepted
+// as before.
+func assertIOSAppEngineIsToolchains(appPath, iosBundleDir string) (string, error) {
+	want := machOBuildID(filepath.Join(iosBundleDir, "flutter_framework"))
+	if want == "" {
+		return "unknown", nil
+	}
+	got := machOBuildID(filepath.Join(appPath, "Frameworks", "Flutter.framework", "Flutter"))
+	if got != want {
+		return "", fmt.Errorf("the built app embeds engine build %q, not the selected toolchain's %q: the build folder holds "+
+			"another engine's files; run `flutter clean` in the project and build the release again", got, want)
+	}
+	return got, nil
+}
+
+// machOBuildID is the LC_UUID of an arm64 Mach-O (thin or fat), in hex; empty when the file has none.
+func machOBuildID(path string) string {
+	uuidOf := func(f *macho.File) string {
+		const lcUUID = 0x1b
+		for _, l := range f.Loads {
+			if raw := l.Raw(); len(raw) >= 24 && f.ByteOrder.Uint32(raw) == lcUUID {
+				return hex.EncodeToString(raw[8:24])
+			}
+		}
+		return ""
+	}
+	if fat, err := macho.OpenFat(path); err == nil {
+		defer fat.Close()
+		for _, a := range fat.Arches {
+			if a.Cpu == macho.CpuArm64 {
+				return uuidOf(a.File)
+			}
+		}
+		return ""
+	}
+	f, err := macho.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	return uuidOf(f)
 }
 
 // assertSoroqIOSFrameworkInApp finds the Flutter engine binary embedded in a built .app and asserts it is
@@ -541,7 +608,7 @@ func buildIOSAppDill(projectDir, toolchainVersion string, extraArgs []string) (s
 	cmd := exec.Command(flutterBin, args...)
 	cmd.Dir = projectDir
 	cmd.Stdin = os.Stdin
-	cmd.Env = soroqFlutterBuildEnv(os.Environ())
+	cmd.Env = withIOSMainStack(soroqFlutterBuildEnv(os.Environ()))
 	buildErr := runSoroqBuildCommand(cmd, projectDir, "Building iOS app with the Soroq toolchain (--local-engine "+iosLocalEngineTargetName+")", "ios")
 	if retryArgs, retry := iconTreeShakeFallbackArgs(buildErr, args[1:]); retry {
 		retryCmd := exec.Command(flutterBin, append([]string{"build"}, retryArgs...)...)
@@ -571,7 +638,11 @@ func buildIOSAppDill(projectDir, toolchainVersion string, extraArgs []string) (s
 		if err := assertSoroqIOSFrameworkInApp(appPath); err != nil {
 			return "", fmt.Errorf("built .app Flutter.framework check: %w", err)
 		}
-		fmt.Fprintf(os.Stdout, "app: %s (embedded Flutter.framework == SOROQ %s)\n", appPath, soroqIOSFrameworkSHA256)
+		id, err := assertIOSAppEngineIsToolchains(appPath, iosBundleDir)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(os.Stdout, "app: %s (embedded Flutter.framework is %s's, build id %s)\n", appPath, toolchainVersion, id)
 	}
 	if dillErr != nil {
 		return "", fmt.Errorf("flutter build ios succeeded but app.dill was not found under %s: %w", projectDir, dillErr)

@@ -313,10 +313,13 @@ type dartDecl struct {
 type dartFile struct {
 	toks  []dartTok
 	decls []dartDecl
+	// aliases: a class that only names others, to the classes its members are written in, the last applied first
+	// (`class X = A with M, N;` -> N, M; `typedef X = Y;` -> Y).
+	aliases map[string][]string
 }
 
 func indexDartFile(src string) *dartFile {
-	f := &dartFile{toks: scanDart(src)}
+	f := &dartFile{toks: scanDart(src), aliases: map[string][]string{}}
 	f.index()
 	return f
 }
@@ -350,12 +353,13 @@ func (f *dartFile) index() {
 			chunkStart = i + 1
 		case "{":
 			if name, ok := f.classHeader(sc.depth, chunkStart, i); ok {
+				f.primaryConstructor(name, sc.depth, chunkStart, i)
 				scopes = append(scopes, dartScope{name: name, depth: sc.depth + 1})
 				chunkStart = i + 1
 				bodyOpen = false
 				continue
 			}
-			bodyOpen = true
+			bodyOpen = f.opensBody(sc.depth, chunkStart, i)
 		case "}":
 			// the closer of a body opened at member depth carries member depth (depth after close)
 			if bodyOpen {
@@ -369,6 +373,109 @@ func (f *dartFile) index() {
 		sc := scopes[len(scopes)-1]
 		f.emitChunk(sc.name, sc.depth, chunkStart, len(f.toks))
 	}
+}
+
+// opensBody reports whether the member-depth `{` at brace opens the body its declaration ends with, rather than a
+// literal, closure or switch inside an expression the declaration goes on after (`final m = {...}.map(...);`).
+func (f *dartFile) opensBody(depth, from, brace int) bool {
+	hdr := f.headerTokens(depth, from, brace)
+	for _, j := range hdr {
+		if f.toks[j].kind == dtPunct && f.toks[j].text == "=>" {
+			return false
+		}
+	}
+	_, stop := f.declHeader(hdr)
+	if stop < 0 {
+		return true
+	}
+	if f.toks[stop].text == "=" {
+		return false
+	}
+	// `C(...) : a = {...}, b = 1 {`: the body follows a finished expression, a literal never does.
+	for _, j := range hdr {
+		if j > stop && f.toks[j].kind == dtPunct && f.toks[j].text == ":" {
+			return f.endsExpression(from, brace-1)
+		}
+	}
+	return true
+}
+
+// endsExpression reports whether an expression can end with token at: a body may follow it, a literal's `{` may not.
+func (f *dartFile) endsExpression(from, at int) bool {
+	t := f.toks[at]
+	if t.kind != dtPunct {
+		return t.text != "const" || t.kind == dtString
+	}
+	switch t.text {
+	case ")", "]", "}", "!", "++", "--":
+		return true
+	case ">":
+		// `f<int> {` instantiates f and ends there; `= <int>{` goes on with a literal.
+		for angle, j := 1, at-1; j > from; j-- {
+			switch {
+			case f.toks[j].depth != t.depth || f.toks[j].kind != dtPunct:
+			case f.toks[j].text == "<":
+				if angle--; angle == 0 {
+					return f.toks[j-1].kind == dtIdent && f.toks[j-1].text != "const"
+				}
+			case strings.HasSuffix(f.toks[j].text, ">"):
+				angle++
+			}
+		}
+	}
+	return false
+}
+
+// dartModifiers may stand before a record type, whose `(` is then not a parameter list's.
+var dartModifiers = map[string]bool{"static": true, "final": true, "late": true, "const": true, "external": true,
+	"covariant": true, "abstract": true, "augment": true, "var": true}
+
+// declHeader returns a member's header -- the tokens up to its parameter list, body, initializer or end -- without the
+// parts of its types that look like those: type arguments (`Map<String, int> m`, `T f<T>()`), a record type's fields
+// (`(int, String) r`) and a function type's parameters (`void Function(int) cb`). stop is the token that ends the
+// header, -1 when nothing does.
+func (f *dartFile) declHeader(idx []int) (hdr []dartTok, stop int) {
+	sawOperator := false
+	angle := 0
+	for n := 0; n < len(idx); n++ {
+		t := f.toks[idx[n]]
+		if t.kind == dtIdent && t.text == "operator" && angle == 0 {
+			sawOperator = true
+		}
+		if t.kind == dtPunct && !sawOperator {
+			switch {
+			case t.text == "<":
+				angle++
+				continue
+			case angle > 0 && t.text != "=>" && strings.HasSuffix(t.text, ">"): // `>`, or the `?>` of `<int?>`
+				angle--
+				continue
+			}
+		}
+		if angle > 0 {
+			continue
+		}
+		if t.kind == dtPunct && t.text == "(" && !sawOperator {
+			typeParens := len(hdr) > 0 && hdr[len(hdr)-1].kind == dtIdent && hdr[len(hdr)-1].text == "Function"
+			if !typeParens {
+				typeParens = true
+				for _, h := range hdr {
+					typeParens = typeParens && h.kind == dtIdent && dartModifiers[h.text]
+				}
+			}
+			if typeParens {
+				for n+1 < len(idx) && f.toks[idx[n]].text != ")" {
+					n++
+				}
+				continue
+			}
+		}
+		if t.kind == dtPunct && (t.text == "(" || (!sawOperator && (t.text == "=>" || t.text == "{" || t.text == "=" || t.text == ";" || t.text == ","))) {
+			return hdr, idx[n]
+		}
+		hdr = append(hdr, t)
+	}
+	return hdr, -1
 }
 
 // headerTokens returns the indexes of the tokens at `depth` in [from, to), with annotations
@@ -432,6 +539,36 @@ func (f *dartFile) classHeader(depth, from, brace int) (string, bool) {
 	return "", false
 }
 
+// primaryConstructor files a class header that declares one (`class C(final int x)`, `class C.named(this.x)`): its
+// default values and super arguments are the constructor's code.
+func (f *dartFile) primaryConstructor(name string, depth, from, brace int) {
+	hdr := f.headerTokens(depth, from, brace)
+	for i, j := range hdr {
+		if f.toks[j].text != name || i+1 >= len(hdr) {
+			continue
+		}
+		key, angle := "new "+name+".", 0
+		for _, k := range hdr[i+1:] {
+			t := f.toks[k]
+			switch {
+			case t.text == "<":
+				angle++
+			case angle > 0 && strings.HasSuffix(t.text, ">"):
+				angle--
+			case angle > 0 || t.text == ".":
+			case t.text == "(":
+				f.decls = append(f.decls, dartDecl{scope: name, keys: []string{key}, start: from, end: brace + 1})
+				return
+			case key == "new "+name+"." && f.toks[k-1].text == ".":
+				key += t.text
+			default:
+				return
+			}
+		}
+		return
+	}
+}
+
 var dartOperatorNames = map[string]bool{
 	"==": true, "[]": true, "[]=": true, "+": true, "-": true, "*": true, "/": true, "~/": true, "%": true,
 	"<": true, ">": true, "<=": true, ">=": true, "&": true, "|": true, "^": true, "~": true, "<<": true,
@@ -440,6 +577,9 @@ var dartOperatorNames = map[string]bool{
 
 func (f *dartFile) emitChunk(scope string, depth, start, end int) {
 	if start >= end {
+		return
+	}
+	if f.classAlias(depth, start, end) {
 		return
 	}
 	for j := start; j < end; j++ {
@@ -459,6 +599,52 @@ func (f *dartFile) emitChunk(scope string, depth, start, end int) {
 	f.decls = append(f.decls, dartDecl{scope: scope, keys: keys, isConst: isConst, start: start, end: end})
 }
 
+// classAlias records a `class X = A with M, N;` or `typedef X = Y;` chunk, and reports whether it is one.
+func (f *dartFile) classAlias(depth, start, end int) bool {
+	idx := f.headerTokens(depth, start, end)
+	hdr, stop := f.declHeader(idx)
+	if stop < 0 || f.toks[stop].text != "=" || len(hdr) < 2 {
+		return false
+	}
+	isTypedef := hdr[0].text == "typedef"
+	isClass := false
+	for _, t := range hdr[:len(hdr)-1] {
+		isClass = isClass || t.text == "class"
+	}
+	if !isTypedef && !isClass {
+		return false
+	}
+	// The named types after `=` (a typedef's) or `with` (a class's), without prefixes and type arguments.
+	var named []string
+	take, angle := isTypedef, 0
+	for _, j := range idx {
+		t := f.toks[j]
+		switch {
+		case j <= stop:
+		case t.text == "<":
+			angle++
+		case angle > 0 && strings.HasSuffix(t.text, ">"):
+			angle--
+		case angle > 0:
+		case t.text == "with":
+			take = true
+		case t.text == "Function": // a function type names no class
+			take, named = false, nil
+		case t.text == "implements" || t.text == "(":
+			take = false
+		case t.text == "." && len(named) > 0:
+			named = named[:len(named)-1]
+		case take && t.kind == dtIdent:
+			named = append(named, t.text)
+		}
+	}
+	for i, k := 0, len(named)-1; i < k; i, k = i+1, k-1 {
+		named[i], named[k] = named[k], named[i]
+	}
+	f.aliases[hdr[len(hdr)-1].text] = named
+	return true
+}
+
 // chunkKeys names a member chunk the way the VM names the Function(s) it produces:
 //
 //	method/function     foo
@@ -467,28 +653,18 @@ func (f *dartFile) emitChunk(scope string, depth, start, end int) {
 //	constructor         new C. / new C.named   (factory and redirecting forms too)
 //	operator            ==, [], unary-, ...
 func (f *dartFile) chunkKeys(scope string, depth, start, end int) ([]string, bool) {
-	var hdr []dartTok // member-depth tokens, annotations skipped
-	stop := -1
+	hdr, stop := f.declHeader(f.headerTokens(depth, start, end)) // annotations skipped
 	isConst := false
-	sawOperator := false
-	for _, j := range f.headerTokens(depth, start, end) {
-		t := f.toks[j]
-		if t.kind == dtIdent && t.text == "operator" {
-			sawOperator = true
-		}
-		if t.kind == dtPunct && (t.text == "(" || (!sawOperator && (t.text == "=>" || t.text == "{" || t.text == "=" || t.text == ";" || t.text == ","))) {
-			stop = j
-			break
-		}
-		if t.kind == dtIdent && t.text == "const" {
-			isConst = true
-		}
-		hdr = append(hdr, t)
+	for _, t := range hdr {
+		isConst = isConst || (t.kind == dtIdent && t.text == "const")
 	}
 	if stop < 0 || len(hdr) == 0 {
 		return nil, isConst
 	}
 	st := f.toks[stop]
+	if hdr[0].text == "this" && scope != "" { // a primary constructor's initializers and body
+		return []string{"new " + scope + "."}, isConst
+	}
 	for i, t := range hdr {
 		if t.kind == dtIdent && t.text == "operator" && st.text == "(" {
 			var b strings.Builder
@@ -503,7 +679,7 @@ func (f *dartFile) chunkKeys(scope string, depth, start, end int) ([]string, boo
 		}
 	}
 	last := hdr[len(hdr)-1]
-	if last.kind != dtIdent {
+	if last.kind != dtIdent && !(last.text == "*" && (st.text == "{" || st.text == "=>")) {
 		return nil, isConst
 	}
 	prevIs := func(k int, text string) bool {
@@ -523,10 +699,20 @@ func (f *dartFile) chunkKeys(scope string, depth, start, end int) ([]string, boo
 		if last.text == scope {
 			return []string{"new " + scope + "."}, isConst
 		}
+		if scope != "" { // `new(...)`, `const new named(...)`, `factory(...)`, `factory named(...)`
+			if last.text == "new" || (last.text == "factory" && (len(hdr) == 1 || hdr[0].text == "const" || hdr[0].text == "external")) {
+				return []string{"new " + scope + "."}, isConst
+			}
+			if prevIs(1, "new") || prevIs(1, "factory") {
+				return []string{"new " + scope + "." + last.text}, isConst
+			}
+		}
 		return []string{last.text}, isConst
 	case "=>", "{":
-		if prevIs(1, "get") {
-			return []string{"get:" + last.text}, isConst
+		for i, t := range hdr[:len(hdr)-1] { // `get x`, `get x async`, `get x sync*`
+			if t.kind == dtIdent && t.text == "get" && hdr[i+1].kind == dtIdent {
+				return []string{"get:" + hdr[i+1].text}, isConst
+			}
 		}
 		return nil, isConst
 	default: // "=", ";", ",": a field (or top-level variable) declaration, possibly several
@@ -545,8 +731,12 @@ func (f *dartFile) chunkKeys(scope string, depth, start, end int) ([]string, boo
 				}
 				continue
 			}
-			if t.depth == depth && t.kind == dtPunct && t.text == "," && j+1 < end && f.toks[j+1].kind == dtIdent && f.toks[j+1].depth == depth {
-				add(f.toks[j+1].text)
+			// (a declarator's name is followed by its initializer, the next one or the end; a type argument is not)
+			if t.depth == depth && t.kind == dtPunct && t.text == "," && j+2 < end && f.toks[j+1].kind == dtIdent && f.toks[j+1].depth == depth {
+				switch f.toks[j+2].text {
+				case "=", ",", ";":
+					add(f.toks[j+1].text)
+				}
 			}
 			j++
 		}
@@ -620,6 +810,23 @@ func (f *dartFile) find(scope, key string) []dartDecl {
 	return out
 }
 
+// implicitConstructor reports whether scope is a class with members but no constructor written in it.
+func (f *dartFile) implicitConstructor(scope string) bool {
+	members := false
+	for _, d := range f.decls {
+		if scope == "" || d.scope != scope {
+			continue
+		}
+		members = true
+		for _, k := range d.keys {
+			if strings.HasPrefix(k, "new ") {
+				return false
+			}
+		}
+	}
+	return members
+}
+
 // constLiterals maps each const declaration's names to the literals of its initializer chunk.
 func (f *dartFile) constLiterals() map[string]map[string]bool {
 	out := map[string]map[string]bool{}
@@ -659,7 +866,7 @@ func dartDeclTarget(ownerClass, fnName string) (scope, key string, ok bool) {
 	for strings.HasPrefix(fn, "dyn:") {
 		fn = strings.TrimPrefix(fn, "dyn:")
 	}
-	if strings.HasPrefix(fn, "[") || strings.HasPrefix(fn, "<") {
+	if (strings.HasPrefix(fn, "[") || strings.HasPrefix(fn, "<")) && !dartOperatorNames[fn] {
 		return "", "", false
 	}
 	// Extension members are top-level functions named `Ext|member` (tear-off helpers `Ext|get#m`).
@@ -668,6 +875,12 @@ func dartDeclTarget(ownerClass, fnName string) (scope, key string, ok bool) {
 		fn = fn[bar+1:]
 		fn = strings.TrimPrefix(fn, "get#")
 		fn = strings.TrimPrefix(fn, "set#")
+		if strings.HasPrefix(fn, "constructor#") { // an extension type's
+			return scope, "new " + scope + "." + strings.TrimPrefix(fn, "constructor#"), true
+		}
+		if strings.HasPrefix(scope, "_extension#") {
+			scope = "" // an extension without a name, whose members the scanner files under none
+		}
 	}
 	if strings.HasPrefix(fn, "new ") {
 		// `new C.` / `new C.named`; the class part must be the owner

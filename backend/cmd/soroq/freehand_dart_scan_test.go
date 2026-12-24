@@ -155,3 +155,172 @@ func TestUTF16Offset(t *testing.T) {
 		t.Fatalf("utf16 offset %d, want 1", got)
 	}
 }
+
+// Every type a declaration may start with, and initializers that go on after a closing brace. A declaration the scanner
+// does not find makes the value check refuse a patch whose constants it cannot attribute (package:timeago's
+// `Map<String, LookupMessages> _lookupMessagesMap`, whose "en" an app's own strings share).
+func TestDartScanFindsDeclarationsWhateverTheirType(t *testing.T) {
+	f := indexDartFile(`
+Map<String, LookupMessages> _map = {'en': EnMessages(), 'es': EsMessages()};
+Map<String, List<int?>>? _nested = <String, List<int?>>{'n': [1]}, _second = {'s': []};
+(int, String) pair = (1, 'p');
+final (int, {String name}) named = (2, name: 'nm');
+void Function(int, String)? callback;
+final Map<String, void Function(int)> table = {'t': (i) {}};
+var chained = {'a'}.union({'b'}).toList();
+final picked = flag ? {'c': 1} : {'d': 2};
+final made = () { return 'e'; }();
+T generic<T extends Comparable<T>>(T x, {Map<String, int> m = const {}}) { return use('g', x); }
+(int, String) record() { return (1, 'r'); }
+Future<(int, String)> later() async { return (1, 'l'); }
+int less(int a, int b) => a < b ? 1 : 2;
+String after() => 'z';
+class Box<K, V> extends Base<K> {
+  static final Map<K, V> cache = {}, spare = {'q': 1};
+  final a, b;
+  Box(this.v) : a = {'x': 1}, b = <int>{2} { print('body'); }
+  Box.other() : a = {}, b = const {'y'};
+  Box.sure(this.v) : a = find('su')! { print('re'); }
+  Box.typed(this.v) : a = <int, List<String?>>{1: ['ty']}, b = const <int>{} { print('pe'); }
+  Box.torn(this.v) : a = make<int> { print('to'); }
+  Map<K, V> get all => {...cache, 'k': 1};
+  Iterable<K> get lazy sync* { yield* from('lz'); }
+  Future<K> get soon async => at('so');
+  bool operator <(Box<K, V> o) => name('lt');
+  Map<String, int> operator [](Map<String, int> i) { return at('ix'); }
+  R fold<R>(R Function(K, V) f) { return f('fo'); }
+}
+String last() => 'end';
+`)
+	for _, c := range []struct{ scope, key, lits string }{
+		{"", "init:_map", "en es"},
+		{"", "init:_nested", "n s"},
+		{"", "init:_second", "n s"},
+		{"", "init:pair", "p"},
+		{"", "init:named", "nm"},
+		{"", "get:callback", ""},
+		{"", "init:table", "t"},
+		{"", "init:chained", "a b"},
+		{"", "init:picked", "c d"},
+		{"", "init:made", "e"},
+		{"", "generic", "g"},
+		{"", "record", "r"},
+		{"", "later", "l"},
+		{"", "less", ""},
+		{"", "after", "z"},
+		{"Box", "init:cache", "q"},
+		{"Box", "init:spare", "q"},
+		{"Box", "new Box.", "body x"},
+		{"Box", "new Box.other", "y"},
+		{"Box", "new Box.sure", "re su"},
+		{"Box", "new Box.typed", "pe ty"},
+		{"Box", "new Box.torn", "to"},
+		{"Box", "get:lazy", "lz"},
+		{"Box", "get:soon", "so"},
+		{"Box", "get:all", "k"},
+		{"Box", "<", "lt"},
+		{"Box", "[]", "ix"},
+		{"Box", "fold", "fo"},
+		{"", "last", "end"},
+	} {
+		d := f.find(c.scope, c.key)
+		if len(d) != 1 {
+			t.Errorf("%s.%s: %d declarations, want 1", c.scope, c.key, len(d))
+			continue
+		}
+		var got []string
+		for l := range f.literals(d[0].start, d[0].end) {
+			got = append(got, l)
+		}
+		sort.Strings(got)
+		if g := strings.Join(got, " "); g != c.lits {
+			t.Errorf("%s.%s holds %q, want %q", c.scope, c.key, g, c.lits)
+		}
+	}
+	for _, wrong := range []string{"String", "int", "LookupMessages", "Function", "union", "V"} {
+		if d := f.find("", wrong); len(d) != 0 {
+			t.Errorf("a type or call was taken for a declaration: %s", wrong)
+		}
+	}
+}
+
+// Classes whose members are written elsewhere: a class alias, a typedef, a class without a constructor, an extension
+// without a name.
+func TestDartScanFollowsAliases(t *testing.T) {
+	f := indexDartFile(`
+abstract class Fixed<E> = ListBase<E> with FixedMixin<E>, p.Other<Map<E, int>> implements I<E>;
+typedef ListMixin<E> = ListBase<E>;
+typedef Callback = void Function(int);
+class Style { final name = 'posix'; int f() => 1; }
+class Made { Made._(); }
+extension on Frame { int get length => use('len'); }
+`)
+	for name, want := range map[string]string{"Fixed": "Other FixedMixin", "ListMixin": "ListBase", "Callback": ""} {
+		if got := strings.Join(f.aliases[name], " "); got != want {
+			t.Errorf("alias %s names %q, want %q", name, got, want)
+		}
+	}
+	if !f.implicitConstructor("Style") || f.implicitConstructor("Made") || f.implicitConstructor("Nowhere") {
+		t.Error("implicit constructors are told apart wrongly")
+	}
+	scope, key, ok := dartDeclTarget("::", "_extension#0|get#length@123")
+	if !ok || len(f.find(scope, "get:"+key)) != 1 {
+		t.Errorf("an unnamed extension's getter was not found (%q %q)", scope, key)
+	}
+	x := &pathASourceIndex{files: map[string]*dartFile{"a.dart": f}, kernel: &freehandKernel{}}
+	if got := strings.Join(x.memberScopes(pathAOwner{script: "a.dart"}, "_X&Object&Fixed&ListMixin"), " "); got != "ListMixin ListBase Fixed Other FixedMixin Object" {
+		t.Errorf("a mixin application is looked up in %q", got)
+	}
+}
+
+// Constructors in the short syntax, primary constructors and extension types.
+func TestDartScanFindsShortConstructors(t *testing.T) {
+	f := indexDartFile(`
+class Name {
+  final String v;
+  new _(this.v) { print('un'); }
+  const new() : v = 'em';
+  factory of(String s) => Name._(s + 'of');
+  factory() => Name._('fa');
+  Object factory(int x) => 'method';
+}
+class Point<T>(final int x, [final String s = 'df']) extends Base('su') {
+  final f = 'fi';
+  this : assert(x > 0) { print('th'); }
+}
+class Pair.of(final int a) { int get b => a; }
+extension type Id(int v) { Id.next(int o) : v = use('id'); }
+class Plain extends Base<(int, String)> { final z = 'z'; }
+`)
+	lits := func(scope, key string) string {
+		var got []string
+		for _, d := range f.find(scope, key) {
+			for l := range f.literals(d.start, d.end) {
+				got = append(got, l)
+			}
+		}
+		sort.Strings(got)
+		return strings.Join(got, " ")
+	}
+	for _, c := range [][3]string{
+		{"Name", "new Name._", "un"},
+		{"Name", "new Name.of", "of"},
+		{"Name", "new Name.", "em fa"},
+		{"Name", "factory", "method"},
+		{"Point", "new Point.", "df su th"},
+		{"Id", "new Id.next", "id"},
+	} {
+		if got := lits(c[0], c[1]); got != c[2] {
+			t.Errorf("%s holds %q, want %q", c[1], got, c[2])
+		}
+	}
+	if len(f.find("Pair", "new Pair.of")) != 1 {
+		t.Error("a named primary constructor was not found")
+	}
+	if !f.implicitConstructor("Plain") || f.implicitConstructor("Point") || f.implicitConstructor("Name") {
+		t.Error("implicit constructors are told apart wrongly")
+	}
+	if scope, key, ok := dartDeclTarget("::", "Id|constructor#next"); !ok || scope != "Id" || key != "new Id.next" {
+		t.Errorf("extension type constructor: %q %q", scope, key)
+	}
+}

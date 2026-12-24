@@ -97,7 +97,7 @@ const freehandBootstrapDefaultOrdering = `
   // The previous ordering ran checkForUpdate() before app.main(), and checkForUpdate() reached the
   // activation path itself -- so redirects were installed before the first frame and the later post-frame
   // activation found the work already done and no-opped. The split existed on paper only.
-  app.main();
+  _soroqAppMain();
 
   final SoroqEngineLaneController? c = controller;
   if (c != null) {
@@ -124,10 +124,10 @@ const freehandBootstrapDefaultOrdering = `
 const freehandBootstrapActivateFirstOrdering = `
   final SoroqEngineLaneController? c = controller;
   if (c == null) {
-    app.main();
+    _soroqAppMain();
     return;
   }
-  await soroqRunAppAfterRestoreActivation(c, app.main%s);
+  await soroqRunAppAfterRestoreActivation(c, _soroqAppMain%s);
   // The hosted check runs only after developer main() is live, exactly as in the default ordering.
   c.checkForUpdate().then((SoroqOtaStatus st) {
     if (st.error == null && st.isPatched && st.activeVersion != 0) {
@@ -136,7 +136,17 @@ const freehandBootstrapActivateFirstOrdering = `
   }).catchError((Object _, StackTrace __) {});
 `
 
+// freehandBootstrapMainVariable declares the variable the bootstrap calls the app's main() through.
+const freehandBootstrapMainVariable = `
+// The app's main(), called through a variable the compiler must assume can change. Called directly, a short
+// main() (void main() => runApp(const MyApp())) was inlined into package:soroq_flutter's code, which a patch
+// cannot replace, and every patch that touched main() was refused.
+@pragma('vm:entry-point')
+void Function() _soroqAppMain = app.main;
+`
+
 func freehandBootstrapSource(cfg freehandBootstrapConfig) string {
+	mainVariable := freehandBootstrapMainVariable
 	ordering := freehandBootstrapDefaultOrdering
 	if cfg.ActivateBeforeDeveloperMain {
 		// Bake the declared launch colour in, or omit the argument so the package fallback applies.
@@ -145,6 +155,10 @@ func freehandBootstrapSource(cfg freehandBootstrapConfig) string {
 			firstFrameArg = ", firstFrame: const SoroqHandoffFrame(color: Color(" + cfg.LaunchColorARGB + "))"
 		}
 		ordering = fmt.Sprintf(freehandBootstrapActivateFirstOrdering, firstFrameArg)
+	}
+	if cfg.CallsMainDirectly {
+		mainVariable = ""
+		ordering = strings.ReplaceAll(ordering, "_soroqAppMain", "app.main")
 	}
 	// Development only (SOROQ_BOOTSTRAP_DEBUG=1, on the release AND its patches, or the entrypoints
 	// differ): print why an update was not applied. A normal bootstrap is byte-identical without it.
@@ -173,7 +187,7 @@ const String _soroqRuntimeId = '%s';
 const String _soroqChannel = '%s';
 const String _soroqControlPlaneBaseUrl = '%s';
 const String _soroqPinnedEnginePublicKeyHex = '%s';
-
+%s
 Future<void> main() async {
   // Phases from the TRUE bootstrap entry. Recorded here, not inside the helper, because the helper is
   // only reached after binding init, controller configuration and restorePrepare -- naming a phase
@@ -210,7 +224,7 @@ Future<void> main() async {
 %s
 
 }
-`, cfg.EntrypointImport, cfg.AppID, cfg.RuntimeID, cfg.Channel, cfg.ControlPlaneBaseURL, cfg.PinnedEnginePubKeyHex, ordering)
+`, cfg.EntrypointImport, cfg.AppID, cfg.RuntimeID, cfg.Channel, cfg.ControlPlaneBaseURL, cfg.PinnedEnginePubKeyHex, mainVariable, ordering)
 }
 
 // freehandBootstrapConfig is the resolved zero-touch runtime config baked into the bootstrap.
@@ -227,6 +241,9 @@ type freehandBootstrapConfig struct {
 	// redirects installed before ANY frame; this ordering presents Soroq's own frame first, and it passed
 	// on a physical iPhone (no black frame, patched first build, initState, retention, rollback).
 	ActivateBeforeDeveloperMain bool
+	// CallsMainDirectly: a patch for a base whose bootstrap called app.main() directly (before
+	// freehandBootstrapMainVariable) regenerates that bootstrap: it is part of the program being diffed.
+	CallsMainDirectly bool
 	// LaunchColorARGB is the developer-declared launch-screen colour from soroq.yaml, as 0xAARRGGBB.
 	// Empty means undeclared, and the generated bootstrap then omits the argument so the package
 	// fallback applies. Flutter cannot read the native launch screen, so this is the only way the
@@ -341,6 +358,7 @@ func prepareFreehandZeroTouch(projectDir, pinnedKeyHex string, developerPassthro
 	}
 	cfg := freehandBootstrapConfig{
 		ActivateBeforeDeveloperMain: freehandActivateBeforeMain(projectDir, runtimeID),
+		CallsMainDirectly:           freehandBaseCallsMainDirectly(projectDir, runtimeID),
 		LaunchColorARGB:             launchColor,
 		AppID:                       appID,
 		RuntimeID:                   strings.ToLower(runtimeID),
@@ -507,6 +525,19 @@ func freehandActivateBeforeMain(projectDir, runtimeID string) bool {
 		return false
 	}
 	return meta.ColdStartOrdering == freehandOrderingActivateBeforeMain
+}
+
+// freehandBaseCallsMainDirectly reports whether a persisted base's bootstrap called app.main() directly; a new
+// base never does.
+func freehandBaseCallsMainDirectly(projectDir, runtimeID string) bool {
+	raw, err := os.ReadFile(filepath.Join(freehandReleaseDir(projectDir, runtimeID), "baseline.json"))
+	if err != nil {
+		return false
+	}
+	var meta struct {
+		MainCall string `json:"bootstrap_main_call"`
+	}
+	return json.Unmarshal(raw, &meta) != nil || meta.MainCall != freehandMainCallVariable
 }
 
 // soroqFlutterStagesNextLaunch reports whether the soroq_flutter this project resolves defers changes that
