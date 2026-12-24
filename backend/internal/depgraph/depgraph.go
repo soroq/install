@@ -128,9 +128,7 @@ type depsSection struct {
 // handled by a visited set. Any runtime edge that cannot be resolved to a locked, on-disk package fails
 // closed with an actionable error.
 func Resolve(projectDir string) (Graph, error) {
-	return ResolveAt(projectDir,
-		filepath.Join(projectDir, "pubspec.lock"),
-		filepath.Join(projectDir, ".dart_tool", "package_config.json"))
+	return ResolveAt(projectDir, LockPath(projectDir), ConfigPath(projectDir))
 }
 
 // ResolveAt resolves the graph for projectDir using an EXPLICIT lock and package_config rather than the
@@ -216,6 +214,9 @@ func ResolveAt(projectDir, lockPath, cfgPath string) (Graph, error) {
 		visited[name] = true
 
 		lp, ok := lf.Packages[name]
+		if !ok {
+			lp, ok = workspaceLockEntry(projectDir, pkgRoots[name])
+		}
 		if !ok {
 			return Graph{}, fmt.Errorf("unresolved runtime dependency %q (required by %q) is absent from pubspec.lock — run `flutter pub get`; refusing to classify an incomplete runtime graph", name, via[name])
 		}

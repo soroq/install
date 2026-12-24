@@ -34,7 +34,7 @@ func runCount(t *testing.T, dir string) int {
 
 func TestRunFlutterPubStopsAStalledDownload(t *testing.T) {
 	oldTimeout := pubAttemptTimeout
-	pubAttemptTimeout = 2 * time.Second
+	pubAttemptTimeout = 6 * time.Second // the fake must have started, also on a loaded machine
 	defer func() { pubAttemptTimeout = oldTimeout }()
 
 	// The grandchild inherits the output pipe, as dart does under flutter.

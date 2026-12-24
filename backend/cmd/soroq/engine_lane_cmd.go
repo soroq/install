@@ -154,6 +154,10 @@ var (
 )
 
 func runReleaseIOSEngineBuild(args []string) error {
+	if asksForHelp(args) {
+		return runReleaseIOS([]string{"--help"})
+	}
+	args = withDefaultIOSReleaseToolchain(args)
 	projectDirForFrontend, _ := flagValue(args, "project-dir")
 	pinFrontendForPlatform(projectDirForFrontend, "ios")
 	head, passthrough := splitFlutterPassthrough(args)
@@ -163,7 +167,7 @@ func runReleaseIOSEngineBuild(args []string) error {
 	}
 	toolchain, _ := flagValue(head, "toolchain")
 	if strings.TrimSpace(toolchain) == "" {
-		return errors.New("`soroq release ios --engine --build` requires --toolchain <version> (the cached iOS toolchain installed by `soroq toolchain install`)")
+		return errors.New("`soroq release ios --engine --build` found no installed iOS toolchain to use by default: run `soroq setup --platforms=ios`, or pass --toolchain <version> (`soroq toolchain list` shows the installed ones)")
 	}
 	if releaseID, ok := flagValue(head, "release-id"); ok {
 		if err := validateNewReleaseID(projectDir, "ios", releaseID); err != nil {
@@ -291,6 +295,10 @@ func iosEngineBuildPassthrough(dynamicInterfacePath string, developerArgs []stri
 // patchable_manifest_sha256 in the baseline), then delegate to soroqctl forwarding the regenerated
 // manifest. A changed/reordered patchable set fails clearly here (a new base release is required).
 func runPatchIOSEngineScaffolded(args []string) error {
+	if asksForHelp(args) {
+		return runPatchIOS([]string{"--help"})
+	}
+	args = withDefaultIOSPatchToolchain(args)
 	projectDirForFrontend, _ := flagValue(args, "project-dir")
 	pinFrontendForPlatform(projectDirForFrontend, "ios")
 	head, passthrough := splitFlutterPassthrough(args)

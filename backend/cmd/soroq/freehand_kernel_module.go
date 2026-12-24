@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -64,4 +65,35 @@ func verifyFreehandKernelModule(synthOut string, manifestBytes []byte, graphDige
 		return fmt.Errorf("the kernel module builder produced no bytecode")
 	}
 	return nil
+}
+
+// assertFreehandRedirectsPatchable: every function the module redirects is one the store build compiled so that a
+// patch can enter it, which its manifest lists. The phone refuses the whole patch over one that is not ("transition:
+// base not patchable/retained") and stays on the store version, so it is never published. (A swapped function is
+// entered another way, and need not be listed.)
+func assertFreehandRedirectsPatchable(relDir string, abi []freehandReplacementEntry) error {
+	manifest, err := os.ReadFile(filepath.Join(relDir, "soroq_app_manifest.txt"))
+	if err != nil {
+		return fmt.Errorf("read the base manifest: %w", err)
+	}
+	patchable := map[string]bool{}
+	for _, line := range strings.Split(string(manifest), "\n") {
+		patchable[strings.TrimSpace(line)] = true
+	}
+	var refused []string
+	for _, e := range abi {
+		if !strings.HasPrefix(e.Kind, "swap:") && !patchable[e.BaseIdentity] {
+			refused = append(refused, e.BaseIdentity)
+		}
+	}
+	if len(refused) == 0 {
+		return nil
+	}
+	sort.Strings(refused)
+	shown := refused
+	if len(shown) > 5 {
+		shown = shown[:5]
+	}
+	return fmt.Errorf("the patch replaces %d function(s) this release cannot take a patch in, and every phone would refuse it: %s. "+
+		"Nothing was published; this is a bug in the Soroq CLI, please report it", len(refused), strings.Join(shown, ", "))
 }

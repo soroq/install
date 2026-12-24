@@ -25,6 +25,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"soroq/backend/internal/depgraph"
 )
 
 const (
@@ -38,6 +40,11 @@ const (
 	// dependency graph is validated + bound separately via FreehandDependencyDescriptor, so
 	// adding/updating a Dart dependency keeps the toolchain recipe digest invariant.
 	freehandRecipeSchemaV2 = "soroq.freehand.source_kernel_recipe.v2"
+
+	// The build modes a recipe compiles for. Every recipe a CLI before v0.17.1 wrote says "profile", whatever the
+	// app was built as (see freehand_dart_defines.go).
+	freehandRecipeReleaseMode = "release"
+	freehandRecipeProfileMode = "profile"
 )
 
 // FreehandSourceKernelRecipe is the exact, reproducible recipe for the non-AOT source kernel. Recorded in
@@ -47,12 +54,12 @@ type FreehandSourceKernelRecipe struct {
 	Schema           string   `json:"schema"` // freehandRecipeSchemaV1 / V2
 	Entrypoint       string   `json:"entrypoint"`
 	Target           string   `json:"target"`            // "flutter"
-	BuildMode        string   `json:"build_mode"`        // "profile" (matches the freehand release build)
+	BuildMode        string   `json:"build_mode"`        // the app build's: "release" or "profile"
 	Flavor           string   `json:"flavor"`            // "" when none
 	PlatformDillRel  string   `json:"platform_dill_rel"` // path relative to flutterRoot
 	PlatformDillSHA  string   `json:"platform_dill_sha256"`
 	GenKernelSHA     string   `json:"gen_kernel_sha256"` // the gen_kernel (frontend compiler) snapshot bytes
-	DartDefines      []string `json:"dart_defines"`      // sorted
+	DartDefines      []string `json:"dart_defines"`      // in the order they are compiled
 	Experiments      []string `json:"experiments"`       // sorted
 	PackageConfigSHA string   `json:"package_config_sha256"`
 	// PluginRegistrant: the build compiled the generated Dart plugin registrant in as well (flutter_tools
@@ -153,10 +160,12 @@ func flutterProfilePlatformDillRel(flutterRoot string) (string, error) {
 }
 
 // buildFreehandSourceKernelRecipe assembles the reproducible recipe from flutterRoot + the project's
-// package_config. Entrypoint/target/build-mode mirror the freehand release build (flutter build ios
-// --profile, entrypoint lib/main.dart, no experiments). A flavored build records the flavor and the
-// FLUTTER_APP_FLAVOR define Flutter adds to the compiled Dart (ios_engine_flavor.go).
-func buildFreehandSourceKernelRecipe(projectDir, flutterRoot, flavor string) (FreehandSourceKernelRecipe, error) {
+// package_config. Entrypoint/target mirror the freehand release build, and buildMode and dartDefines are what
+// that build was given (freehand_dart_defines.go): they decide what `fromEnvironment` constants the code has.
+func buildFreehandSourceKernelRecipe(projectDir, flutterRoot, flavor, buildMode string, dartDefines []string) (FreehandSourceKernelRecipe, error) {
+	if _, err := dartModeDefines(buildMode); err != nil {
+		return FreehandSourceKernelRecipe{}, err
+	}
 	platRel, err := flutterProfilePlatformDillRel(flutterRoot)
 	if err != nil {
 		return FreehandSourceKernelRecipe{}, err
@@ -190,15 +199,26 @@ func buildFreehandSourceKernelRecipe(projectDir, flutterRoot, flavor string) (Fr
 		Entrypoint:       entrypoint,
 		PluginRegistrant: fileExists(filepath.Join(projectDir, filepath.FromSlash(freehandPluginRegistrantRel))),
 		Target:           "flutter",
-		BuildMode:        "profile",
+		BuildMode:        buildMode,
 		Flavor:           flavor,
 		PlatformDillRel:  platRel,
 		PlatformDillSHA:  platSHA,
 		GenKernelSHA:     genSHA,
-		DartDefines:      flavorDartDefines(flavor),
+		DartDefines:      dartDefines,
 		Experiments:      []string{},
 		PackageConfigSHA: pkgCfgSHA,
 	}, nil
+}
+
+// dartModeDefines are the environment constants of a build mode, as flutter_tools passes them to the compiler.
+func dartModeDefines(buildMode string) ([]string, error) {
+	switch buildMode {
+	case freehandRecipeReleaseMode:
+		return []string{"-Ddart.vm.profile=false", "-Ddart.vm.product=true"}, nil
+	case freehandRecipeProfileMode:
+		return []string{"-Ddart.vm.profile=true", "-Ddart.vm.product=false"}, nil
+	}
+	return nil, fmt.Errorf("unknown app build mode %q (want release or profile)", buildMode)
 }
 
 // generateFreehandSourceKernel runs ONE deterministic `gen_kernel --no-aot` compilation per the recipe
@@ -216,15 +236,18 @@ func generateFreehandSourceKernel(projectDir, flutterRoot string, recipe Freehan
 	if !fileExists(entrypoint) {
 		return "", fmt.Errorf("entrypoint not found: %s", entrypoint)
 	}
-	args := []string{
+	mode, err := dartModeDefines(recipe.BuildMode)
+	if err != nil {
+		return "", err
+	}
+	args := append([]string{
 		"--disable-dart-dev", genKernel,
 		"--target", recipe.Target,
 		"--platform", platform,
 		"--packages", pkgConfig,
 		"--no-aot", "--no-embed-sources",
-		"-Ddart.vm.profile=true", "-Ddart.vm.product=false",
 		"--output", outPath,
-	}
+	}, mode...)
 	for _, d := range recipe.DartDefines {
 		args = append(args, "-D"+d)
 	}
@@ -348,7 +371,11 @@ func captureCompilationInputDigest(projectDir string) (string, error) {
 		return "", err
 	}
 	for _, rel := range []string{"pubspec.yaml", "pubspec.lock", filepath.Join(".dart_tool", "package_config.json")} {
-		if err := addFile(filepath.Join(projectDir, rel), "cfg:"+rel); err != nil {
+		path := filepath.Join(projectDir, rel)
+		if rel == "pubspec.lock" {
+			path = depgraph.LockPath(projectDir)
+		}
+		if err := addFile(path, "cfg:"+rel); err != nil {
 			return "", err
 		}
 	}

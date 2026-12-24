@@ -502,9 +502,15 @@ func copyFileContents(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, srcInfo.Mode().Perm())
+	// (A name of its own: two builds preparing the same shared toolchain at once each rename their own copy.)
+	out, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".tmp-*")
 	if err != nil {
+		return err
+	}
+	tmp := out.Name()
+	if err := out.Chmod(srcInfo.Mode().Perm()); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {

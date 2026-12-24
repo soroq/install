@@ -127,7 +127,7 @@ func TestFreehandZeroTouch_GeneratesGlueWithoutTouchingLib(t *testing.T) {
 		"return c.checkForUpdate().then((SoroqOtaStatus st) {",
 		"if (st.error == null && st.isPatched && st.activeVersion != 0) {",
 		"soroqCommitStableOnHealthyFrame(c, st.activeVersion);",
-		"app.main();",
+		"_soroqAppMain();",
 	} {
 		if !strings.Contains(bootstrap, want) {
 			t.Fatalf("bootstrap missing %q", want)
@@ -155,7 +155,7 @@ func TestFreehandZeroTouch_GeneratesGlueWithoutTouchingLib(t *testing.T) {
 	//
 	// So: enumerate every controller call that appears before `app.main();` and require it to be one of
 	// the two that provably install no redirect. Anything else fails, on either variable name.
-	appMain := strings.Index(bootstrap, "app.main();")
+	appMain := strings.Index(bootstrap, "_soroqAppMain();")
 	activate := strings.Index(bootstrap, "soroqActivateRestoredAfterFirstFrame(c)")
 	if appMain < 0 || activate < 0 {
 		t.Fatalf("bootstrap is missing an ordering anchor (app.main=%d activate=%d)", appMain, activate)

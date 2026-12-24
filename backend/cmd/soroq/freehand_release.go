@@ -586,7 +586,7 @@ func verifyFreehandStagingStrict(projectDir, appDill, analyzerSha string) (analy
 // receipt/index field, all hashes, the config digest, and the content address are recomputed from live
 // inputs and must match — then persists exactly the verified manifest/graph and the EXACT kernel that
 // gen_snapshot consumed.
-func persistFreehandBaselineFromBuild(projectDir, appDill, analyzerSha, flutterRoot, toolchainVersion, preBuildSourceDigest, producedMapPath string, obfAuth *freehandObfuscationAuthorization, flavor string, depMap *freehandDependencyMapCapture) (string, error) {
+func persistFreehandBaselineFromBuild(projectDir, appDill, analyzerSha, flutterRoot, toolchainVersion, preBuildSourceDigest, producedMapPath string, obfAuth *freehandObfuscationAuthorization, app freehandAppBuild, depMap *freehandDependencyMapCapture) (string, error) {
 	analysisDir, manifestPath, graphPath, err := verifyFreehandStagingStrict(projectDir, appDill, analyzerSha)
 	if err != nil {
 		return "", fmt.Errorf("freehand staging revalidation failed: %w", err)
@@ -619,7 +619,7 @@ func persistFreehandBaselineFromBuild(projectDir, appDill, analyzerSha, flutterR
 		return "", fmt.Errorf("hash package_config.json: %w", err)
 	}
 	// Dual-kernel v2: build the source-kernel recipe + generate the non-AOT source-fidelity companion.
-	recipe, err := buildFreehandSourceKernelRecipe(projectDir, flutterRoot, flavor)
+	recipe, err := buildFreehandSourceKernelRecipe(projectDir, flutterRoot, app.flavor, app.dartMode, app.dartDefines)
 	if err != nil {
 		return "", fmt.Errorf("build source-kernel recipe: %w", err)
 	}
@@ -712,6 +712,7 @@ func persistFreehandBaselineFromBuild(projectDir, appDill, analyzerSha, flutterR
 			return "", err
 		}
 		bl.Obfuscation = obfBinding
+		bl.ObfuscatedNamesResolved = depMap != nil && depMap.SourceNames
 	}
 	relDir, err := persistFreehandBaselineWithDependencyMap(projectDir, bl, appDill, sourceKernelPath, manifestPath, graphPath, baseDepGraph, producedMapPath, ifaceFiles, depMap)
 	if err != nil {
@@ -790,14 +791,14 @@ func adoptFreehandObjectGraph(projectDir, relDir string) error {
 // freehandFinalizeBuild persists the immutable baseline and registers the release AFTER a fully
 // successful build. Fail-build atomicity for the product release command: any non-nil buildErr aborts
 // with NO baseline persisted and NO release delegate invoked — nothing partial is left behind.
-func freehandFinalizeBuild(head []string, projectDir, appDill string, buildErr error, analyzerSha, flutterRoot, toolchain, preBuildSourceDigest, producedMapPath string, obfAuth *freehandObfuscationAuthorization, flavor string, depMap *freehandDependencyMapCapture) error {
+func freehandFinalizeBuild(head []string, projectDir, appDill string, buildErr error, analyzerSha, flutterRoot, toolchain, preBuildSourceDigest, producedMapPath string, obfAuth *freehandObfuscationAuthorization, app freehandAppBuild, depMap *freehandDependencyMapCapture) error {
 	if buildErr != nil {
 		return fmt.Errorf("freehand build failed; no baseline persisted and no release registered: %w", buildErr)
 	}
 	if strings.TrimSpace(appDill) == "" {
 		return errors.New("freehand build reported success but produced no app.dill")
 	}
-	relDir, err := freehandPersistFn(projectDir, appDill, analyzerSha, flutterRoot, toolchain, preBuildSourceDigest, producedMapPath, obfAuth, flavor, depMap)
+	relDir, err := freehandPersistFn(projectDir, appDill, analyzerSha, flutterRoot, toolchain, preBuildSourceDigest, producedMapPath, obfAuth, app, depMap)
 	if err != nil {
 		return fmt.Errorf("persist freehand baseline: %w", err)
 	}
@@ -953,6 +954,9 @@ func runReleaseIOSEngineBuildFreehand(head, passthrough []string, projectDir, to
 	obfuscating := len(detectObfuscationFlags(passthrough)) > 0 && obfAuth != nil && obfAuth.Allowed
 	producedMapPath := ""
 	if obfuscating {
+		if err := requireFrontendObfuscatedManifest(flutterRoot); err != nil {
+			return err
+		}
 		// A UNIQUE scratch directory per invocation. A fixed path let two releases in one project
 		// delete and adopt each other's map; nothing about "clear the stale one first" fixes that,
 		// because both builds are writing the same name at the same time.
@@ -1051,6 +1055,11 @@ func runReleaseIOSEngineBuildFreehand(head, passthrough []string, projectDir, to
 	// anyway). Any problem with it fails the release before a baseline exists.
 	var depMap *freehandDependencyMapCapture
 	if buildErr == nil && depMapDeclared {
+		if obfuscating {
+			if err := translateFreehandBuildRecords(producedMapPath, freehandObjectGraphBuildPath(projectDir), depMapPath, fpPath, flPath, cgPath); err != nil {
+				return fmt.Errorf("freehand build succeeded but its records could not be translated to source names; no baseline persisted and no release registered: %w", err)
+			}
+		}
 		if depMap, err = collectFreehandDependencyMap(projectDir, depMapPath, buildStart, depMapCounted); err != nil {
 			return fmt.Errorf("freehand build succeeded but its dependency map is unusable; no baseline persisted and no release registered: %w", err)
 		}
@@ -1070,7 +1079,16 @@ func runReleaseIOSEngineBuildFreehand(head, passthrough []string, projectDir, to
 			}
 		}
 	}
-	return freehandFinalizeBuild(head, projectDir, appDill, buildErr, analyzerSha, flutterRoot, toolchain, preBuildSourceDigest, producedMapPath, obfAuth, freehandBuildFlavor(passthrough), depMap)
+	if depMap != nil {
+		depMap.SourceNames = obfuscating
+	}
+	var app freehandAppBuild
+	if buildErr == nil {
+		if app, err = freehandBuiltApp(projectDir, toolchain, passthrough, buildStart); err != nil {
+			return fmt.Errorf("freehand build succeeded but how its Dart was compiled is unknown; no baseline persisted and no release registered: %w", err)
+		}
+	}
+	return freehandFinalizeBuild(head, projectDir, appDill, buildErr, analyzerSha, flutterRoot, toolchain, preBuildSourceDigest, producedMapPath, obfAuth, app, depMap)
 }
 
 // freehandProjectAppID reads app_id from the project's soroq.yaml.

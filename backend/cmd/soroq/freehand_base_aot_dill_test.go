@@ -96,6 +96,14 @@ printf '{"supported":true,"blockers":[]}' > "$out/freehand_diff.json"
 	if got := run(inputs["app.dill"]); !strings.Contains(got, "--base-aot-dill "+inputs["app.dill"]) {
 		t.Fatalf("base AOT kernel not passed: %s", got)
 	}
+	if got := run(inputs["app.dill"]); strings.Contains(got, "--r12-follows") {
+		t.Fatalf("a base without a call graph gets no R12 plan, but the diff was told of one: %s", got)
+	}
+	defer resetFreehandR12()
+	freehandR12.CallGraphPath = "callgraph.tsv"
+	if got := run(inputs["app.dill"]); !strings.Contains(got, "--r12-follows") {
+		t.Fatalf("the diff was not told that the R12 plan follows: %s", got)
+	}
 	if got := run(""); strings.Contains(got, "--base-aot-dill") {
 		t.Fatalf("no base AOT kernel, but the flag was passed: %s", got)
 	}

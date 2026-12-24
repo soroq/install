@@ -74,7 +74,7 @@ func TestGeneratedBootstrapOmitsTheArgumentWhenUndeclared(t *testing.T) {
 	if strings.Contains(src, "SoroqHandoffFrame(color:") {
 		t.Fatal("with no declared colour the bootstrap must omit the argument so the package fallback applies")
 	}
-	if !strings.Contains(src, "soroqRunAppAfterRestoreActivation(c, app.main)") {
+	if !strings.Contains(src, "soroqRunAppAfterRestoreActivation(c, _soroqAppMain)") {
 		t.Fatalf("expected the bare helper call:\n%s", src)
 	}
 }

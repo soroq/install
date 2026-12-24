@@ -72,7 +72,10 @@ var (
 	callGraphWrittenRe = regexp.MustCompile(`^# written=([0-9]+)$`)
 	// R49: a capability line of the engine that wrote the graph.
 	callGraphCapabilityPrefix = "# soroq.capability "
-	callGraphKinds            = map[string]bool{"direct": true, "table": true, "ic": true, "closure": true, "inline": true}
+	// R83: `# soroq.capability knows\t<function>\t<how>\t<class>|<member>`: what the function's code took from knowing
+	// every class of the program (runtime/vm/compiler/cha.h). A capability line, so older versions keep and skip it.
+	callGraphKnowsPrefix = callGraphCapabilityPrefix + "knows\t"
+	callGraphKinds       = map[string]bool{"direct": true, "table": true, "ic": true, "closure": true, "inline": true}
 	// R13: `selector  <offset>|<argc or -1>|<unboxed 0/1>  <interface target>` (the dispatch fallback);
 	// R23 bases add `|<registers>` (leading arguments the call passes in registers).
 	// R23 adds `|<registers>`; R29 adds `|<param reps>:<return rep>|<registers uncapped>` to an unboxed selector.
@@ -283,9 +286,88 @@ var freehandR12 struct {
 	Active        bool
 	Swaps         map[string]bool // base identities (manifest lines) the module swaps
 	EntrySwap     bool            // the base's engine declares soroq_entry_swap_v1
+	// Awaited are the base functions outside the app's patchable code that hold a copy of a changed one, each with
+	// the refusal it is unless the plan replaces it.
+	Awaited []freehandR12Awaited
 	// Replan runs the plan again with the classes the synthesis found the module copies (its manifest's
 	// r12_copied_classes): the plan the module was built with, whose swaps the ABI check then holds it to.
 	Replan func(copied []string) error
+	// Copied are the base classes an earlier synthesis of this patch found the module copies: planned with from the
+	// start (errFreehandR12Replan).
+	Copied []string
+}
+
+// freehandR12Awaited is a base function the plan must replace, and what refuses the patch when it does not.
+type freehandR12Awaited struct{ Caller, Refusal string }
+
+// assertFreehandR12Replaces refuses a patch when base code that copied a changed function stays in place, or holds as a
+// constant the tear-off of one the patch does not swap.
+func assertFreehandR12Replaces(rep *FreehandDiffReport, plan *freehandR12Plan) error {
+	swapped := make(map[string]bool, len(plan.Swap))
+	for _, id := range plan.Swap {
+		swapped[id] = true
+	}
+	for _, id := range rep.TearOffsToSwap {
+		if !swapped[id] {
+			return fmt.Errorf("the private function %s is used as a value (passed to Isolate.run or compute, stored, or passed as "+
+				"a callback) by code of the base that a patch leaves in place, and the base keeps no record of the function to "+
+				"replace it by. Deliver this change with a store release (there, pass a closure that calls the function, such as "+
+				"`() => _f()`, instead of the function itself: later patches can follow that)", id)
+		}
+	}
+	if len(freehandR12.Awaited) == 0 {
+		return nil
+	}
+	replaced := make(map[string]bool, len(plan.Replaced))
+	for _, id := range plan.Replaced {
+		replaced[id] = true
+	}
+	var msgs []string
+	for _, a := range freehandR12.Awaited {
+		if !replaced[a.Caller] {
+			msgs = append(msgs, a.Refusal)
+		}
+	}
+	if len(msgs) == 0 {
+		return nil
+	}
+	return freehandCopiedCodeRefusal(rep, msgs)
+}
+
+// errFreehandR12Replan: the classes the module copies call for redirecting app code the patch's diff does not name.
+// The patch is planned again with them, so every check sees the same diff.
+type errFreehandR12Replan struct{ copied []string }
+
+func (e *errFreehandR12Replan) Error() string {
+	return "the classes the module copies call for redirects the patch's plan lacks: " + strings.Join(e.copied, ", ")
+}
+
+// freehandMaxReplans bounds how often a patch is planned again (each time with more copied classes).
+const freehandMaxReplans = 4
+
+// freehandR12ReplanRequest reads what a failed synthesis asks to be planned again with: nil when it failed for
+// another reason, or asks for nothing the plan did not already have.
+func freehandR12ReplanRequest(synthOut string) error {
+	raw, err := os.ReadFile(filepath.Join(synthOut, "r12_replan.json"))
+	if err != nil {
+		return nil
+	}
+	var req struct {
+		Copied []string `json:"copied"`
+	}
+	if json.Unmarshal(raw, &req) != nil {
+		return nil
+	}
+	have := make(map[string]bool, len(freehandR12.Copied))
+	for _, c := range freehandR12.Copied {
+		have[c] = true
+	}
+	for _, c := range req.Copied {
+		if !have[c] {
+			return &errFreehandR12Replan{copied: req.Copied}
+		}
+	}
+	return nil
 }
 
 func resetFreehandR12() {
@@ -293,6 +375,8 @@ func resetFreehandR12() {
 	freehandR12.Active, freehandR12.EntrySwap = false, false
 	freehandR12.Swaps = nil
 	freehandR12.Replan = nil
+	freehandR12.Copied = nil
+	freehandR12.Awaited = nil
 }
 
 // stageFreehandCandidateAOTKernel keeps the candidate build's AOT kernel (the build directory is reused by
@@ -334,7 +418,13 @@ type freehandR12Plan struct {
 	ChangedFields int              `json:"changed_fields"`
 	Redirect      []map[string]any `json:"redirect"`
 	Swap          []string         `json:"swap"`
-	Refusals      []string         `json:"refusals"`
+	// NotRedirectable are the changed declarations the base keeps no findable function for (a package's, compiled
+	// into its callers or proved constant): the device could not redirect them, and refuses a patch that asks. They
+	// leave the diff's changed set; the module carries them and the plan delivers their callers.
+	NotRedirectable []string `json:"not_redirectable"`
+	// Replaced are the base functions (`library::Class::member`) whose place the patch takes.
+	Replaced []string `json:"replaced"`
+	Refusals []string `json:"refusals"`
 }
 
 // applyFreehandR12Plan runs the analyzer's R12 plan for a base with a call graph and folds its result
@@ -352,8 +442,15 @@ func applyFreehandR12Plan(dart, analyzer, candSourceDill, packageConfig, relDir 
 		return nil, errors.New("the base records a call graph (engine R12) but the candidate was not built, so the framework " +
 			"code this patch invalidates cannot be determined")
 	}
-	plan, err := runFreehandR12Plan(dart, analyzer, candSourceDill, packageConfig, relDir, diffJSONPath, extraArgs...)
+	planArgs := append([]string{}, extraArgs...)
+	if len(freehandR12.Copied) > 0 {
+		planArgs = append(planArgs, "--r12-copied", strings.Join(freehandR12.Copied, ","))
+	}
+	plan, err := runFreehandR12Plan(dart, analyzer, candSourceDill, packageConfig, relDir, diffJSONPath, planArgs...)
 	if err != nil {
+		return plan, err
+	}
+	if err := assertFreehandR12Replaces(rep, plan); err != nil {
 		return plan, err
 	}
 	have := make(map[string]bool, len(rep.Changed))
@@ -361,6 +458,10 @@ func applyFreehandR12Plan(dart, analyzer, candSourceDill, packageConfig, relDir 
 		if ml, _ := c["manifestLine"].(string); ml != "" {
 			have[ml] = true
 		}
+	}
+	dropped := dropFreehandR12NotRedirectable(rep, plan.NotRedirectable)
+	for _, ml := range plan.NotRedirectable {
+		delete(have, ml)
 	}
 	added := []string{}
 	for _, d := range plan.Redirect {
@@ -387,6 +488,9 @@ func applyFreehandR12Plan(dart, analyzer, candSourceDill, packageConfig, relDir 
 		if err != nil {
 			return err
 		}
+		if err := assertFreehandR12Replaces(rep, again); err != nil {
+			return err
+		}
 		// The diff the module was synthesized from is final: a redirect only the copies call for cannot be added.
 		for _, d := range again.Redirect {
 			if ml, _ := d["manifestLine"].(string); !have[ml] {
@@ -401,7 +505,7 @@ func applyFreehandR12Plan(dart, analyzer, candSourceDill, packageConfig, relDir 
 			"%d swapped\n", len(copied), again.Carried, again.Swapped)
 		return nil
 	}
-	if len(added) > 0 {
+	if len(added) > 0 || dropped > 0 {
 		sort.Strings(rep.ChangedPatchable)
 		if rep.Counts == nil {
 			rep.Counts = map[string]int{}
@@ -416,6 +520,37 @@ func applyFreehandR12Plan(dart, analyzer, candSourceDill, packageConfig, relDir 
 	fmt.Fprintf(os.Stdout, "framework ripple (R12): %d member(s) compiled differently; %d carried, %d swapped, %d app member(s) redirected\n",
 		plan.Seeds, plan.Carried, plan.Swapped, len(added))
 	return plan, nil
+}
+
+// dropFreehandR12NotRedirectable moves the changed declarations the plan says the base cannot redirect from the
+// report's changed set to R12NotRedirectable (the analyzer reads them there on every later pass), and says how many.
+func dropFreehandR12NotRedirectable(rep *FreehandDiffReport, lines []string) int {
+	drop := make(map[string]bool, len(lines))
+	for _, ml := range lines {
+		drop[ml] = true
+	}
+	kept := make([]map[string]any, 0, len(rep.Changed))
+	n := 0
+	for _, c := range rep.Changed {
+		if ml, _ := c["manifestLine"].(string); drop[ml] {
+			rep.R12NotRedirectable = append(rep.R12NotRedirectable, c)
+			n++
+			continue
+		}
+		kept = append(kept, c)
+	}
+	if n == 0 {
+		return 0
+	}
+	rep.Changed = kept
+	patchable := make([]string, 0, len(rep.ChangedPatchable))
+	for _, ml := range rep.ChangedPatchable {
+		if !drop[ml] {
+			patchable = append(patchable, ml)
+		}
+	}
+	rep.ChangedPatchable = patchable
+	return n
 }
 
 // runFreehandR12Plan runs the analyzer's R12 plan (--r12-plan) and checks what it says it cannot deliver.
@@ -433,7 +568,7 @@ func runFreehandR12Plan(dart, analyzer, candSourceDill, packageConfig, relDir, d
 	if graph := filepath.Join(relDir, freehandObjectGraphName); fileExists(graph) {
 		args = append(args, "--aot-graph", graph)
 	}
-	args = append(args, extraArgs...)
+	args = withFreehandTargetOS(append(args, extraArgs...))
 	cmd := exec.Command(dart, args...)
 	log, err := cmd.CombinedOutput()
 	if err != nil {
@@ -473,7 +608,28 @@ func withFreehandR12(args []string) []string {
 	if !freehandR12.Active {
 		return args
 	}
-	return append(args, "--callgraph", freehandR12.CallGraphPath, "--cand-aot-dill", freehandR12.CandidateAOT)
+	args = append(args, "--callgraph", freehandR12.CallGraphPath, "--cand-aot-dill", freehandR12.CandidateAOT)
+	if len(freehandR12.Copied) > 0 {
+		args = append(args, "--r12-copied", strings.Join(freehandR12.Copied, ","))
+	}
+	return args
+}
+
+// dropFreehandR12UnusedSwaps takes out of the plan the swaps the module builder reports as unused: a framework
+// mixin's member in the base's mixin application of ONE app class (`_X&State&M`) that the module defines whole, so
+// no object runs that application. Anything else missing from the module stays an error.
+func dropFreehandR12UnusedSwaps(lines []string) error {
+	for _, l := range lines {
+		_, class, _, err := splitIdentity(l)
+		if err != nil {
+			return fmt.Errorf("the module manifest's unused swap: %w", err)
+		}
+		if !freehandR12.Swaps[l] || !strings.Contains(class, "&") {
+			return fmt.Errorf("the module left out the swap of %s, which is not a planned swap in a mixin application", l)
+		}
+		delete(freehandR12.Swaps, l)
+	}
+	return nil
 }
 
 // validateFreehandSwapEntry checks one `swap:` ABI entry: the base engine swaps entries, the plan named
@@ -489,6 +645,15 @@ func validateFreehandSwapEntry(e freehandABIEntryView) error {
 		return fmt.Errorf("replacement_abi entry %s has unknown kind %q", e.BaseIdentity, e.Kind)
 	}
 	return nil
+}
+
+// freehandForwarderOf returns the function a dynamic-call forwarder's identity (`lib::Class::dyn:name`) forwards to.
+func freehandForwarderOf(identity string) (string, bool) {
+	_, class, member, err := splitBaseIdentity(identity)
+	if err != nil || class == "" || !strings.HasPrefix(member, "dyn:") {
+		return "", false
+	}
+	return strings.TrimSuffix(identity, member) + strings.TrimPrefix(member, "dyn:"), true
 }
 
 // freehandABIEntryView is the part of an ABI entry the swap check reads.

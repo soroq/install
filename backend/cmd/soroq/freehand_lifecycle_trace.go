@@ -151,8 +151,8 @@ func injectBootstrapLifecycleTrace(src, pkg string) string {
 		"  WidgetsFlutterBinding.ensureInitialized();\n  soroqtrace.trace('bootstrap.start');",
 		1)
 	src = strings.Replace(src,
-		"  app.main();",
-		"  soroqtrace.trace('app.main.called');\n  app.main();",
+		"\n  _soroqAppMain();",
+		"\n  soroqtrace.trace('app.main.called');\n  _soroqAppMain();",
 		1)
 	src = strings.Replace(src,
 		"    soroqActivateRestoredAfterFirstFrame(c).then((_) {",

@@ -119,7 +119,7 @@ func TestFreehandRecipeBindsTheFlavor(t *testing.T) {
 	writeFile(t, filepath.Join(proj, ".dart_tool", "package_config.json"), `{"configVersion":2,"packages":[]}`)
 	digest := map[string]string{}
 	for _, f := range []string{"", "prod", "dev"} {
-		r, err := buildFreehandSourceKernelRecipe(proj, root, f)
+		r, err := buildFreehandSourceKernelRecipe(proj, root, f, freehandRecipeReleaseMode, flavorDartDefines(f))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -135,7 +135,7 @@ func TestFreehandRecipeBindsTheFlavor(t *testing.T) {
 	if digest[""] == digest["prod"] || digest["prod"] == digest["dev"] {
 		t.Fatalf("recipe digests must separate flavors: %v", digest)
 	}
-	base, _ := buildFreehandSourceKernelRecipe(proj, root, "prod")
+	base, _ := buildFreehandSourceKernelRecipe(proj, root, "prod", freehandRecipeReleaseMode, flavorDartDefines("prod"))
 	if err := assertRecipeReproducible(proj, root, base, "prod"); err != nil {
 		t.Fatalf("same flavor must reproduce: %v", err)
 	}

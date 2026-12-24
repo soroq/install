@@ -33,7 +33,7 @@ import (
 // The common cause is mundane: `flutter pub get` has not been run. That is worth an actionable refusal
 // at build time rather than a mystery on a device days later.
 func contractProjectLibraries(projectDir string) (appLibs []string, depLibs []string, err error) {
-	g, resolveErr := depgraph.Resolve(projectDir)
+	g, resolveErr := resolveProjectGraph(projectDir)
 	if resolveErr != nil {
 		return nil, nil, fmt.Errorf(
 			"cannot determine this project's own libraries for the retention contract: %w\n\n"+

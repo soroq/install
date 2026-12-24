@@ -232,6 +232,8 @@ func loadVerifiedBaselineCodeFingerprints(relDir string, m *FreehandBaselineMeta
 type freehandPlanOptions struct {
 	toolchain   string
 	passthrough []string
+	// r12Copied are the classes an earlier synthesis found the module copies (errFreehandR12Replan).
+	r12Copied []string
 	// buildCandidateFingerprints is injectable for tests; nil means the real candidate build.
 	buildCandidateFingerprints func(projectDir, toolchain, relDir string, passthrough []string) (map[string]string, error)
 	// buildCandidateApp builds the candidate app without fingerprints (the icon-glyph check needs only

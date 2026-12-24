@@ -162,11 +162,11 @@ func containsPathSegment(p, seg string) bool {
 	}
 }
 
-// The isolated workspace must SEED from Soroq's pinned lock, not the developer's. Persisting a pinned
+// The isolated workspace must SEED from Soroq's pinned lock too, not only the developer's. Persisting a pinned
 // lock is only half the fix: if the next resolution seeds from a project lock that `flutter pub get`
 // stripped of toolchain-only packages, it re-imports the damage and the patch is refused with a wall of
 // "was removed from the runtime dependency graph" errors naming packages the developer never added.
-func TestWorkspaceSeedsFromThePinnedLockNotTheProjectLock(t *testing.T) {
+func TestWorkspaceSeedKeepsWhatOnlyThePinnedLockHas(t *testing.T) {
 	dir := t.TempDir()
 	mustWriteFile(t, filepath.Join(dir, "pubspec.yaml"), "name: app\n")
 	mustWriteFile(t, filepath.Join(dir, "pubspec.lock"), developerLock)

@@ -44,8 +44,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"soroq/backend/internal/depgraph"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 // runFlutterPubGetIn runs `flutter pub get` in dir with the Soroq frontend Flutter. Overridable in tests.
@@ -89,7 +92,7 @@ func prepareSoroqBuildResolution(projectDir string) (string, error) {
 	// over A's saved original and then "restore" the rewritten bytes — silently losing the developer's
 	// lock. The isolated workspaces are per-build, but the sidecar and the installed package_config are
 	// project-scoped, so those two steps must not overlap.
-	unlock, err := acquireProjectBuildLock(projectDir)
+	unlock, err := acquireResolutionLock(projectDir)
 	if err != nil {
 		return "", err
 	}
@@ -139,7 +142,7 @@ func prepareSoroqBuildResolution(projectDir string) (string, error) {
 	// vice versa. Keeping the matching lock here lets the graph be read from a consistent pair without
 	// ever touching what the developer owns.
 	if len(pinnedLock) > 0 {
-		if err := writePinnedLock(projectDir, pinnedLock); err != nil {
+		if err := writePinnedLock(projectDir, pinnedLock, inputs.projectLock); err != nil {
 			return "", err
 		}
 	}
@@ -152,13 +155,28 @@ func pinnedLockPath(projectDir string) string {
 	return filepath.Join(projectDir, ".soroq", "build", "pinned-pubspec.lock")
 }
 
-func writePinnedLock(projectDir string, lock []byte) error {
+// pinnedFromLockPath is the developer's pubspec.lock the pinned one was resolved from (see soroqLockSeed).
+func pinnedFromLockPath(projectDir string) string {
+	return filepath.Join(projectDir, ".soroq", "build", "pinned-from-pubspec.lock")
+}
+
+func writePinnedLock(projectDir string, lock, from []byte) error {
 	path := pinnedLockPath(projectDir)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
+	// Without its origin a pinned lock yields to the developer's, so a crash between these steps is safe.
+	if err := os.Remove(pinnedFromLockPath(projectDir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("replace the toolchain-pinned pubspec.lock: %w", err)
+	}
 	if err := writeFileAtomic(path, lock); err != nil {
 		return fmt.Errorf("persist the toolchain-pinned pubspec.lock: %w", err)
+	}
+	if len(from) == 0 {
+		return nil
+	}
+	if err := writeFileAtomic(pinnedFromLockPath(projectDir), from); err != nil {
+		return fmt.Errorf("persist the pubspec.lock the toolchain pinned from: %w", err)
 	}
 	return nil
 }
@@ -173,9 +191,20 @@ func writePinnedLock(projectDir string, lock []byte) error {
 // documented way back.
 func resolveRuntimeGraphPinned(projectDir string) (depgraph.Graph, error) {
 	lock := pinnedLockPath(projectDir)
-	cfg := filepath.Join(projectDir, ".dart_tool", "package_config.json")
+	cfg := depgraph.ConfigPath(projectDir)
 	if _, err := os.Stat(lock); err == nil {
 		return depgraph.ResolveAt(projectDir, lock, cfg)
+	}
+	return depgraph.Resolve(projectDir)
+}
+
+// resolveProjectGraph resolves the graph from the project's own lock -- or, for an app in a pub workspace, the one its
+// build was resolved with: the workspace's lock is of all its packages together.
+func resolveProjectGraph(projectDir string) (depgraph.Graph, error) {
+	if root, err := depgraph.WorkspaceRoot(projectDir); err != nil {
+		return depgraph.Graph{}, err
+	} else if root != "" {
+		return resolveRuntimeGraphPinned(projectDir)
 	}
 	return depgraph.Resolve(projectDir)
 }
@@ -196,6 +225,47 @@ type soroqBuildInputs struct {
 	config []byte // package_config.json, rewritten to point at the real project
 	lock   []byte // pubspec.lock; nil when the resolver wrote none
 	graph  []byte // package_graph.json; nil when the resolver wrote none
+	// projectLock is the developer's pubspec.lock the resolution started from; nil when the project has none.
+	projectLock []byte
+}
+
+// soroqLockSeed is the lock an isolated resolution starts from: the versions the developer's pubspec.lock pins, plus
+// those only an earlier isolated resolution knows.
+//
+// Neither lock alone is right. The developer's misses what the toolchain adds (dynamic_modules and its transitives) and
+// may pin versions the toolchain's SDK cannot take; resolving those afresh would pick other versions than the release
+// has. The pinned lock, once it exists, is as old as the last build: used alone it silently built every release and
+// patch after a `flutter pub upgrade` with the old packages. So a package keeps the pinned entry for as long as the
+// developer's own entry is the one it was pinned from, and takes the developer's entry when that changed. pinnedFrom is
+// the developer's lock at that time; without a record of it (an older CLI's pin) the developer's entries win.
+func soroqLockSeed(project, pinned, pinnedFrom []byte) []byte {
+	if len(project) == 0 {
+		return pinned
+	}
+	type lockFile struct {
+		Packages map[string]any `yaml:"packages"`
+		SDKs     map[string]any `yaml:"sdks,omitempty"`
+	}
+	read := func(raw []byte) (l lockFile, ok bool) {
+		return l, len(raw) > 0 && yaml.Unmarshal(raw, &l) == nil && l.Packages != nil
+	}
+	mine, ok := read(project)
+	seed, pinOK := read(pinned)
+	if !ok || !pinOK {
+		return project
+	}
+	was, recorded := read(pinnedFrom)
+	for name, entry := range mine.Packages {
+		if _, pinnedToo := seed.Packages[name]; pinnedToo && recorded && reflect.DeepEqual(was.Packages[name], entry) {
+			continue
+		}
+		seed.Packages[name] = entry
+	}
+	out, err := yaml.Marshal(seed)
+	if err != nil {
+		return project
+	}
+	return out
 }
 
 // resolveSoroqBuildInputs performs the isolated, TOOLCHAIN-PINNED resolution once and returns the
@@ -241,28 +311,44 @@ func resolveSoroqBuildInputs(projectDir, dynamicModulesDir string) (inputs soroq
 	// Without this, any monorepo or locally-developed plugin fails to resolve here while resolving
 	// fine in the developer's own tree.
 	withDep = pubspecWithAbsolutePathDependencies(withDep, projectDir)
+	// An app in a pub workspace resolves here on its own, as it does in the workspace: see WorkspaceOverrides.
+	workspaceRoot, err := depgraph.WorkspaceRoot(projectDir)
+	if err != nil {
+		return soroqBuildInputs{}, err
+	}
+	if workspaceRoot != "" {
+		withDep = pubspecWithoutTopLevelKey(withDep, "resolution")
+	}
 	if err := os.WriteFile(filepath.Join(workspace, "pubspec.yaml"), []byte(withDep), 0o644); err != nil {
 		return soroqBuildInputs{}, err
 	}
-	// Seed the workspace so resolution starts from existing pins instead of drifting to the newest of
-	// everything. PREFER SOROQ'S OWN PINNED LOCK over the developer's.
-	//
-	// Seeding from the developer's lock propagates any damage in it. A developer who runs
-	// `flutter pub get` with their own Flutter drops the toolchain-only packages (dynamic_modules and
-	// its transitives: code_assets, hooks, logging, objective_c, pub_semver, record_use, yaml); seeding
-	// the isolated workspace from that lock reproduced the loss inside the workspace, and the patch was
-	// then refused with seven "was removed from the runtime dependency graph" errors naming packages the
-	// developer never added. Persisting a pinned lock was only half the fix — it also has to be the
-	// SEED, or the next resolution re-imports the damage.
-	//
-	// Falls back to the developer's lock when no pinned lock exists yet (the first release), and to no
-	// seed at all when neither exists — pub then resolves from scratch.
-	seed := pinnedLockPath(projectDir)
-	if _, err := os.Stat(seed); err != nil {
-		seed = filepath.Join(projectDir, "pubspec.lock")
+	// pub reads pubspec_overrides.yaml next to the pubspec: the isolated resolution must see the same overrides.
+	overrides, err := os.ReadFile(filepath.Join(projectDir, "pubspec_overrides.yaml"))
+	if workspaceRoot != "" {
+		var all map[string]any
+		if all, err = depgraph.WorkspaceOverrides(projectDir, workspaceRoot); err == nil {
+			overrides, err = yaml.Marshal(map[string]any{"dependency_overrides": all})
+		}
+		if err != nil {
+			return soroqBuildInputs{}, err
+		}
 	}
-	if lock, err := os.ReadFile(seed); err == nil {
-		if err := os.WriteFile(filepath.Join(workspace, "pubspec.lock"), lock, 0o644); err != nil {
+	if err == nil {
+		overrides = []byte(pubspecWithAbsolutePathDependencies(string(overrides), projectDir))
+		err = os.WriteFile(filepath.Join(workspace, "pubspec_overrides.yaml"), overrides, 0o644)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return soroqBuildInputs{}, fmt.Errorf("read the project's pubspec_overrides.yaml: %w", err)
+	}
+	// Seed the workspace so resolution starts from existing pins instead of drifting to the newest of everything.
+	projectLock, err := os.ReadFile(depgraph.LockPath(projectDir))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return soroqBuildInputs{}, fmt.Errorf("read the project's pubspec.lock: %w", err)
+	}
+	pinned, _ := os.ReadFile(pinnedLockPath(projectDir))
+	pinnedFrom, _ := os.ReadFile(pinnedFromLockPath(projectDir))
+	if seed := soroqLockSeed(projectLock, pinned, pinnedFrom); len(seed) > 0 {
+		if err := os.WriteFile(filepath.Join(workspace, "pubspec.lock"), seed, 0o644); err != nil {
 			return soroqBuildInputs{}, err
 		}
 	}
@@ -294,7 +380,7 @@ func resolveSoroqBuildInputs(projectDir, dynamicModulesDir string) (inputs soroq
 	if err != nil {
 		return soroqBuildInputs{}, err
 	}
-	return soroqBuildInputs{config: rewritten, lock: pinnedLock, graph: graph}, nil
+	return soroqBuildInputs{config: rewritten, lock: pinnedLock, projectLock: projectLock, graph: graph}, nil
 }
 
 // rewritePackageConfigRoots makes every rootUri absolute and repoints the ROOT package at the real
@@ -415,8 +501,50 @@ func installPackageConfig(projectDir string, data []byte) error {
 
 // lockGuardPath is where the developer's pubspec.lock is parked for the duration of an injection run.
 // It lives under .soroq/ (git-ignored) so the sidecar itself is never a tracked change.
+//
+// The lock of a pub workspace is shared by its apps, so its guard is too: in the workspace root's .dart_tool/, which is
+// git-ignored as well.
 func lockGuardPath(projectDir string) string {
+	if root, err := depgraph.WorkspaceRoot(projectDir); err == nil && root != "" {
+		return filepath.Join(root, ".dart_tool", "soroq", "lockguard", "pubspec.lock")
+	}
 	return filepath.Join(projectDir, ".soroq", "lockguard", "pubspec.lock")
+}
+
+// acquireResolutionLock serialises builds that share a pubspec.lock: of one project, and of the apps of one pub
+// workspace.
+func acquireResolutionLock(projectDir string) (func(), error) {
+	unlock, err := acquireProjectBuildLock(projectDir)
+	if err != nil {
+		return nil, err
+	}
+	root, err := depgraph.WorkspaceRoot(projectDir)
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	if root == "" {
+		return unlock, nil
+	}
+	unlockRoot, err := acquireProjectBuildLock(filepath.Join(root, ".dart_tool"))
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	return func() { unlockRoot(); unlock() }, nil
+}
+
+// pubspecWithoutTopLevelKey drops a top-level scalar entry.
+func pubspecWithoutTopLevelKey(text, key string) string {
+	lines := strings.Split(text, "\n")
+	kept := lines[:0]
+	for _, line := range lines {
+		if name, _, ok := strings.Cut(line, ":"); ok && strings.TrimRight(name, " \t") == key {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
 }
 
 // restoreInterruptedLock repairs a lock left rewritten by a run that died before restoring it. It is
@@ -427,7 +555,7 @@ func restoreInterruptedLock(projectDir string) error {
 	if err != nil {
 		return nil // no interrupted run to repair
 	}
-	lockPath := filepath.Join(projectDir, "pubspec.lock")
+	lockPath := depgraph.LockPath(projectDir)
 	if current, err := os.ReadFile(lockPath); err == nil && string(current) == string(saved) {
 		// Already identical: the previous run restored it but died before clearing the sidecar.
 		return os.Remove(guard)
@@ -443,7 +571,7 @@ func restoreInterruptedLock(projectDir string) error {
 // CocoaPods symlinks, SPM package) matches the resolved plugins, then puts pubspec.lock back exactly as
 // the developer had it.
 func runPluginInjection(projectDir string) error {
-	lockPath := filepath.Join(projectDir, "pubspec.lock")
+	lockPath := depgraph.LockPath(projectDir)
 	original, readErr := os.ReadFile(lockPath)
 	hadLock := readErr == nil
 
@@ -569,6 +697,9 @@ func releaseSoroqIsolatedResolution(projectDir string) error {
 	// that build actually used; the next iOS build re-pins.
 	if err := os.Remove(pinnedLockPath(projectDir)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove the iOS-pinned lock %s: %w", pinnedLockPath(projectDir), err)
+	}
+	if err := os.Remove(pinnedFromLockPath(projectDir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove the iOS-pinned lock's origin %s: %w", pinnedFromLockPath(projectDir), err)
 	}
 	path := filepath.Join(projectDir, ".dart_tool", "package_config.json")
 	raw, err := os.ReadFile(path)

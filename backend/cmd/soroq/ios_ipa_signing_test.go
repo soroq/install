@@ -568,7 +568,7 @@ func TestXMLPlistRoundTrip(t *testing.T) {
 		"s": "a&b<c>", "t": true, "f": false, "i": int64(42), "arr": []any{"x", int64(1)},
 		"d": map[string]any{"n": "v"}, "data": []byte{1, 2, 3}, "date": ipaTestNow,
 	}
-	out, err := parseXMLPlist(encodeXMLPlist(in))
+	out, err := parseXMLPlist(marshalXMLPlist(in))
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}

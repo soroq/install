@@ -779,6 +779,26 @@ func (ix *freehandTranslationIndex) className(library, name string) (string, boo
 	return "", false
 }
 
+// privateNameOf resolves a private member of a class whatever library its name is private to: how a name is renamed
+// does not depend on the library.
+func (ix *freehandTranslationIndex) privateNameOf(enclosing, member string) (string, bool) {
+	if enclosing == "" || !strings.HasPrefix(member[strings.LastIndex(member, ":")+1:], "_") {
+		return "", false
+	}
+	suffix := memberKey("", enclosing, member)
+	found := ""
+	for key, runtime := range ix.members {
+		if !strings.HasSuffix(key, suffix) {
+			continue
+		}
+		if found != "" && found != runtime {
+			return "", false
+		}
+		found = runtime
+	}
+	return found, found != ""
+}
+
 // memberName resolves a member identity, falling back to the selector table for a name that was only
 // ever seen at a call site.
 func (ix *freehandTranslationIndex) memberName(library, enclosing, mangled string) (string, bool) {
@@ -801,6 +821,35 @@ func (ix *freehandTranslationIndex) memberName(library, enclosing, mangled strin
 		return v, true
 	}
 	return "", false
+}
+
+// declarationName resolves a member identity as the replacement ABI spells it. A constructor or factory is
+// `Class.name` there (`Class.` when unnamed), a name the compiler never writes whole: it emits the class and
+// the bare constructor name, and the VM joins the two -- so the runtime name is the two runtime halves joined.
+func (ix *freehandTranslationIndex) declarationName(library, enclosing, member string) (string, bool) {
+	// The forwarder a dynamic call takes: the VM names it after its member.
+	if of, ok := strings.CutPrefix(member, "dyn:"); ok {
+		name, ok := ix.declarationName(library, enclosing, of)
+		return "dyn:" + name, ok
+	}
+	// A static field's initializer function: the VM names it after the field.
+	if field, ok := strings.CutPrefix(member, "init:"); ok {
+		if name, ok := ix.memberName(library, enclosing, member); ok {
+			return name, true
+		}
+		name, ok := ix.memberName(library, enclosing, field)
+		return "init:" + name, ok
+	}
+	suffix, isConstructor := strings.CutPrefix(member, enclosing+".")
+	if enclosing == "" || !isConstructor {
+		return ix.memberName(library, enclosing, member)
+	}
+	class, ok := ix.className(library, enclosing)
+	if !ok || suffix == "" {
+		return class + ".", ok
+	}
+	name, ok := ix.memberName(library, enclosing, suffix)
+	return class + "." + name, ok
 }
 
 // sortedUnresolved renders a stable, bounded list of unresolved identities for a refusal message.
@@ -894,7 +943,7 @@ func translateReplacementABI(
 		if !okClass {
 			unresolved[fmt.Sprintf("base class %s::%s", libURI, class)] = true
 		}
-		runtimeMember, okMember := ix.memberName(libURI, class, member)
+		runtimeMember, okMember := ix.declarationName(libURI, class, member)
 		if !okMember {
 			unresolved[fmt.Sprintf("base member %s::%s::%s", libURI, class, member)] = true
 		}
@@ -902,7 +951,15 @@ func translateReplacementABI(
 		if !okModClass {
 			unresolved[fmt.Sprintf("module class %s::%s", moduleLibrary, e.ModuleClass)] = true
 		}
-		runtimeModuleMember, okModMember := ix.memberName(moduleLibrary, e.ModuleClass, e.ModuleMember)
+		runtimeModuleMember, okModMember := ix.declarationName(moduleLibrary, e.ModuleClass, e.ModuleMember)
+		if !okModMember {
+			// A copy of a library's private member keeps that library's name, which the receipt files it under.
+			runtimeModuleMember, okModMember = ix.declarationName(libURI, e.ModuleClass, e.ModuleMember)
+		}
+		if !okModMember {
+			// Or a third library's: an enum's `_enumToString` is dart:core's name in every library.
+			runtimeModuleMember, okModMember = ix.privateNameOf(e.ModuleClass, e.ModuleMember)
+		}
 		if !okModMember {
 			unresolved[fmt.Sprintf("module member %s::%s::%s", moduleLibrary, e.ModuleClass, e.ModuleMember)] = true
 		}

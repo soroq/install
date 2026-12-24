@@ -319,17 +319,8 @@ func patchPlatform(platform string, rest []string) error {
 // patchLaneArgs is releaseLaneArgs for `soroq patch --platforms=…`.
 func patchLaneArgs(platform string, rest []string) ([]string, error) {
 	rest = applyPlatformScopedOverrides(platform, rest)
-	// An iOS patch is built with the toolchain that built its BASE, read from the base's own baseline:
-	// the active frontend may be a newer engine (Campus 1.0.43 is an R9 base on a machine whose active
-	// toolchain is R10, and that pairing fails inside the kernel compiler).
-	if platform == "ios" && !hasFlag(rest[:flutterPassthroughStart(rest)], "toolchain") {
-		if tc, ok := deriveIOSPatchToolchainFromBase(releaseProjectDir(rest)); ok {
-			rest = appendLaneFlags(rest, "--toolchain", tc)
-			// ... and with a frontend that declares that toolchain: the active one may be newer.
-			if bin, ok := installedFrontendDeclaring(tc); ok {
-				iosPatchBaseFrontend = soroqFrontendChoice{Bin: bin, Provenance: "the frontend that declares " + tc + ", the base's toolchain"}
-			}
-		}
+	if platform == "ios" {
+		rest = withIOSBaseToolchain(rest)
 	}
 	return withDerivedFlags(platform, releaseProjectDir(rest), rest)
 }
@@ -535,6 +526,49 @@ func releaseProjectDir(args []string) string {
 		return "."
 	}
 	return wd
+}
+
+// withIOSBaseToolchain adds --toolchain when the developer passed none and the toolchain that built the
+// project's iOS base is installed. An iOS patch must use the BASE's toolchain: the active frontend may be
+// a newer engine (Campus 1.0.43 is an R9 base on a machine whose active toolchain is R10, and that pairing
+// fails inside the kernel compiler).
+func withIOSBaseToolchain(args []string) []string {
+	if hasFlag(args[:flutterPassthroughStart(args)], "toolchain") {
+		return args
+	}
+	tc, ok := deriveIOSPatchToolchainFromBase(releaseProjectDir(args))
+	if !ok {
+		return args
+	}
+	// ... and with a frontend that declares that toolchain: the active one may be newer.
+	if bin, ok := installedFrontendDeclaring(tc); ok {
+		iosPatchBaseFrontend = soroqFrontendChoice{Bin: bin, Provenance: "the frontend that declares " + tc + ", the base's toolchain"}
+	}
+	return appendLaneFlags(args, "--toolchain", tc)
+}
+
+// withDefaultIOSReleaseToolchain lets `soroq release ios --engine --build` omit --toolchain, as Android and
+// `--platforms=ios` do. When nothing can be derived the arguments are unchanged and the lane says what to do.
+func withDefaultIOSReleaseToolchain(args []string) []string {
+	if hasFlag(args[:flutterPassthroughStart(args)], "toolchain") {
+		return args
+	}
+	tc, err := deriveToolchain("ios")
+	if err != nil {
+		return args
+	}
+	fmt.Fprintf(os.Stderr, "soroq: iOS toolchain %s (installed; override with --toolchain)\n", tc)
+	return appendLaneFlags(args, "--toolchain", tc)
+}
+
+// withDefaultIOSPatchToolchain is the same for `soroq patch ios --engine`. It only ever picks the toolchain
+// of the base: with another engine the patch would not belong to the released app. The scaffolded flow
+// takes no toolchain, so its arguments stay as they are.
+func withDefaultIOSPatchToolchain(args []string) []string {
+	if freehand, err := isFreehandIOSBuild(releaseProjectDir(args)); err != nil || !freehand {
+		return args
+	}
+	return withIOSBaseToolchain(args)
 }
 
 // deriveIOSPatchToolchainFromBase finds the installed iOS toolchain whose engine built this project's

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -83,5 +84,27 @@ func TestPruningKeepsForcedDeclarations(t *testing.T) {
 	}
 	if same["lib::::bump"] || !same["lib::::other"] {
 		t.Fatalf("forced declaration pruned or unforced one kept: %v", same)
+	}
+}
+
+// q11: go_router's _BranchNavigatorProxyState::build, which the store build kept only as an empty declaration.
+func TestRedirectsNeedAPatchableStoreFunction(t *testing.T) {
+	dir := t.TempDir()
+	const kept, dropped = "package:app/main.dart::HomeState::build", "package:go_router/src/route.dart::_ProxyState::build"
+	if err := os.WriteFile(filepath.Join(dir, "soroq_app_manifest.txt"), []byte(kept+"\npackage:app/main.dart::::main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entry := func(id, kind string) freehandReplacementEntry {
+		return freehandReplacementEntry{BaseIdentity: id, Kind: kind}
+	}
+	if err := assertFreehandRedirectsPatchable(dir, []freehandReplacementEntry{entry(kept, "instance-member"), entry(dropped, "swap:instance-member")}); err != nil {
+		t.Fatalf("refused functions the store build can patch: %v", err)
+	}
+	err := assertFreehandRedirectsPatchable(dir, []freehandReplacementEntry{entry(kept, "instance-member"), entry(dropped, "instance-member")})
+	if err == nil || !strings.Contains(err.Error(), dropped) || strings.Contains(err.Error(), kept) {
+		t.Fatalf("want a refusal naming only %s, got %v", dropped, err)
+	}
+	if err := assertFreehandRedirectsPatchable(t.TempDir(), nil); err == nil {
+		t.Fatal("accepted a release without its manifest")
 	}
 }

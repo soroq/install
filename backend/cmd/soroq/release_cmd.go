@@ -544,6 +544,9 @@ func runReleaseAndroid(args []string) error {
 		if err := recordAndroidReleasePluginSet(status.ProjectDir, release.ID); err != nil {
 			return err
 		}
+		if err := recordAndroidReleaseDartDefines(status.ProjectDir, release.ID, flutterBuildArgs); err != nil {
+			return err
+		}
 		if err := recordSoroqLockPin(status.ProjectDir, "android", soroqLockPin{
 			ReleaseID:        release.ID,
 			Version:          release.Version,
@@ -1083,33 +1086,36 @@ func defaultReleaseID(appID, version, arch string) string {
 
 func uploadReleaseArtifact(apiBase string, releaseID string, artifactPath string) (domain.ReleaseArtifact, error) {
 	var zero domain.ReleaseArtifact
-	file, err := os.Open(artifactPath)
-	if err != nil {
-		return zero, err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return zero, err
-	}
-
 	artifactURL := strings.TrimRight(apiBase, "/") +
 		"/v1/releases/" +
 		url.PathEscape(releaseID) +
 		"/artifact?filename=" +
 		url.QueryEscape(filepath.Base(filepath.Clean(artifactPath)))
-	req, err := http.NewRequest(http.MethodPost, artifactURL, file)
-	if err != nil {
-		return zero, err
-	}
-	req.ContentLength = info.Size()
-	req.Header.Set("Content-Type", androidArtifactContentType(artifactPath))
-	req.Header.Set("X-Soroq-Artifact-Filename", filepath.Base(filepath.Clean(artifactPath)))
-	if err := applyOperatorHeaders(req); err != nil {
-		return zero, err
-	}
-
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := doUploadWithRetry(http.DefaultClient, "release artifact", func() (*http.Request, error) {
+		// The transport closes the file, also when the request fails.
+		file, err := os.Open(artifactPath)
+		if err != nil {
+			return nil, err
+		}
+		info, err := file.Stat()
+		if err != nil {
+			file.Close()
+			return nil, err
+		}
+		req, err := http.NewRequest(http.MethodPost, artifactURL, file)
+		if err != nil {
+			file.Close()
+			return nil, err
+		}
+		req.ContentLength = info.Size()
+		req.Header.Set("Content-Type", androidArtifactContentType(artifactPath))
+		req.Header.Set("X-Soroq-Artifact-Filename", filepath.Base(filepath.Clean(artifactPath)))
+		if err := applyOperatorHeaders(req); err != nil {
+			file.Close()
+			return nil, err
+		}
+		return req, nil
+	})
 	if err != nil {
 		return zero, err
 	}

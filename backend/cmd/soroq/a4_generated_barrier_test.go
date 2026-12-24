@@ -62,7 +62,7 @@ func TestGeneratedBootstrapNeverInjectsATestBarrier(t *testing.T) {
 // change every user's startup path with no device evidence behind it.
 func TestActivateBeforeMainStaysOptInInGeneratedOutput(t *testing.T) {
 	def := a4GeneratedBootstrap(false, "")
-	if !strings.Contains(def, "app.main();") {
+	if !strings.Contains(def, "_soroqAppMain();") {
 		t.Fatal("the DEFAULT generated ordering must call app.main() directly")
 	}
 	if strings.Contains(def, "soroqRunAppAfterRestoreActivation") {

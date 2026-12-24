@@ -59,6 +59,20 @@ type freehandDeviceABIEntry struct {
 	RuntimeModuleMember string `json:"runtime_module_member,omitempty"`
 }
 
+// MarshalJSON writes a runtime projection whole. A top-level declaration's runtime_module_class is empty, and the
+// controller refuses an entry WITHOUT the field: left out by `omitempty`, every patch of an obfuscated app that changed a
+// top-level function was published, downloaded and never applied.
+func (e freehandDeviceABIEntry) MarshalJSON() ([]byte, error) {
+	type plain freehandDeviceABIEntry
+	if e.RuntimeBaseIdentity == "" {
+		return json.Marshal(plain(e))
+	}
+	return json.Marshal(struct {
+		plain
+		RuntimeModuleClass string `json:"runtime_module_class"`
+	}{plain(e), e.RuntimeModuleClass})
+}
+
 // freehandDevicePatch carries the shared bytecode filename with NO numeric index — so an old INDEXED client
 // that ignores entrypointContract and reaches its numeric-index path fails closed (index missing) instead of
 // misapplying a freehand payload as an indexed one.
